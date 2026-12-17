@@ -15,6 +15,19 @@ use super::BINARY;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+#[test]
+fn cli_exit_status_and_output_streams() {
+    for (arg, code) in [("--help", 0), ("--version", 0), ("--unknown-option", 1)] {
+        let output = std::process::Command::new(BINARY)
+            .arg(arg)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{arg}");
+        assert_eq!(output.stdout.is_empty(), code != 0, "{arg}");
+        assert_eq!(output.stderr.is_empty(), code == 0, "{arg}");
+    }
+}
+
 struct ChildIo {
     stdin: ChildStdin,
     stdout: ChildStdout,
