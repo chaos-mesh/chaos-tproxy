@@ -102,7 +102,7 @@ The proxy selects all matching rules before applying actions in configuration or
 Actions within a rule execute in the following order.
 
 1. `abort: true` terminates the HTTP exchange without a configured HTTP status.
-2. `delay` waits for the specified duration, such as `500ms` or `5s`.
+2. `delay` waits for a nonnegative duration, such as `500ms`, `1.5s`, or `2m30s`. Use [Jiff's friendly format](https://docs.rs/jiff/1/jiff/fmt/friendly/) with units from hours down to nanoseconds. For a full day, use `24h` instead of `1d`.
 3. `replace` changes the specified fields.
 4. `patch` appends request query parameters or headers, or merges a JSON body.
 

@@ -1,4 +1,5 @@
 use std::convert::TryInto;
+use std::fmt;
 use std::future::Future;
 use std::matches;
 use std::net::SocketAddr;
@@ -7,7 +8,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use anyhow::{anyhow, Result};
-use derivative::Derivative;
 use http::header::HOST;
 use http::uri::{PathAndQuery, Scheme, Uri};
 use http::StatusCode;
@@ -193,16 +193,22 @@ pub async fn serve_http_with_error_return(
 /// HttpService could handle the forwarded connection from [HttpServer], it would parse the packet
 /// content, forwarding the request to the target server, and then return the response to the client.
 /// Also, it would inject the chaos at the same time.
-#[derive(Derivative)]
-#[derivative(Debug)]
 #[derive(Clone)]
 pub struct HttpService {
     remote: SocketAddr,
     target: SocketAddr,
     config: Arc<HTTPConfig>,
-
-    #[derivative(Debug = "ignore")]
     tls_client_config: Option<Arc<ClientConfig>>,
+}
+
+impl fmt::Debug for HttpService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpService")
+            .field("remote", &self.remote)
+            .field("target", &self.target)
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl HttpService {

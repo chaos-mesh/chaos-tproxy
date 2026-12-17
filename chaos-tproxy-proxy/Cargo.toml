@@ -9,8 +9,8 @@ edition = "2018"
 anyhow = "1.0"
 futures = "0.3.10"
 http = "0.2.7"
-humantime-serde = "1.0"
 hyper = {git = "https://github.com/Andrewmatilde/hyper.git", features = ["runtime", "client", "server", "http1", "http2", "stream", "error_return"]}
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 libc = {version = "0.2.81", features = ["std"]}
 serde = {version = "1.0", features = ["derive"]}
 serde_json = "1.0"
@@ -22,7 +22,6 @@ json-patch = "0.2.6"
 base64 = "0.13.0"
 tokio-rustls = "0.23.4"
 rustls = "0.20.4"
-derivative = "2.2.0"
 rustls-pemfile = "1.0.0"
 webpki-roots = "0.22"
 hyper-rustls = { git = "https://github.com/Andrewmatilde/hyper-rustls.git", features = ["http2"] }
