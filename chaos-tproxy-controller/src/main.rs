@@ -20,7 +20,9 @@ async fn main() -> anyhow::Result<()> {
     let opt = match Opt::from_args_checked() {
         Err(e) => {
             if let Some(error) = e.downcast_ref::<clap::Error>() {
-                error.exit();
+                // Keep exit status 1 for invalid arguments and 0 for help and version.
+                error.print()?;
+                exit(i32::from(error.use_stderr()));
             }
             eprintln!("{}", e);
             exit(1)

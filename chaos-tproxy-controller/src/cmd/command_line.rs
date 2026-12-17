@@ -2,36 +2,34 @@ use std::convert::TryInto;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
-use structopt::StructOpt;
+use clap::{ArgAction, Parser};
 use tokio::fs::read_to_string;
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::proxy::config::Config;
 use crate::raw_config::RawConfig;
 
-//todo: name & about. (need discussion)
-#[derive(Debug, StructOpt)]
-#[structopt(name = "chaos-tproxy", about = "The option of chaos-tproxy")]
+#[derive(Debug, Parser)]
+#[command(name = "chaos-tproxy", version, about = "The option of chaos-tproxy")]
 pub struct Opt {
     /// path of config file, required if interactive and daemon mode is disabled
-    #[structopt(name = "FILE", parse(from_os_str))]
+    #[arg(value_name = "FILE")]
     pub input: Option<PathBuf>,
 
     /// Allows applying json config by stdin/stdout
-    #[structopt(short, long)]
+    #[arg(short, long)]
     pub interactive: bool,
 
-    // The number of occurrences of the `v/verbose` flag
     /// Verbose mode (-v, -vv, -vvv, etc.)
-    #[structopt(short, long, parse(from_occurrences))]
+    #[arg(short, long, action = ArgAction::Count)]
     pub verbose: u8,
 
     /// Only run the sub proxy.
-    #[structopt(long)]
+    #[arg(long)]
     pub proxy: bool,
 
     /// ipc path for sub proxy.
-    #[structopt(long)]
+    #[arg(long)]
     pub ipc_path: Option<PathBuf>,
 }
 
@@ -46,14 +44,11 @@ impl Opt {
     }
 
     pub fn from_args_checked() -> Result<Self> {
-        Self::from_args_safe()?.checked()
-    }
-
-    fn checked(self) -> Result<Self> {
-        if !self.interactive && !self.proxy && self.input.is_none() {
+        let opt = Self::try_parse()?;
+        if !opt.interactive && !opt.proxy && opt.input.is_none() {
             return Err(anyhow!("config file is required when interactive mode and daemon mode is all disabled, use `-h | --help` for more details"));
         }
-        Ok(self)
+        Ok(opt)
     }
 }
 
