@@ -91,7 +91,7 @@ pub struct RawSelector {
 pub struct RawActions {
     pub abort: Option<bool>,
     #[serde(default)]
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::friendly::compact::optional")]
     pub delay: Option<Duration>,
     pub replace: Option<RawReplaceAction>,
     pub patch: Option<RawPatchAction>,
@@ -384,8 +384,28 @@ impl TryFrom<RawReplaceAction> for ReplaceAction {
 #[cfg(test)]
 mod tests {
     use std::convert::TryFrom;
+    use std::time::Duration;
 
-    use super::{PatchAction, RawFile, RawPatchAction, TLSConfig, TLSRawConfig};
+    use super::{PatchAction, RawActions, RawFile, RawPatchAction, TLSConfig, TLSRawConfig};
+
+    #[test]
+    fn delay_round_trips_through_proxy_config() {
+        for (input, expected) in [
+            (r#"{}"#, None),
+            (r#"{"delay":null}"#, None),
+            (r#"{"delay":"0s"}"#, Some(Duration::ZERO)),
+            (r#"{"delay":"500ms"}"#, Some(Duration::from_millis(500))),
+            (r#"{"delay":"1.5s"}"#, Some(Duration::from_millis(1500))),
+            (r#"{"delay":"2h45m"}"#, Some(Duration::from_secs(9900))),
+        ] {
+            let actions: RawActions = serde_json::from_str(input).unwrap();
+            assert_eq!(actions.delay, expected);
+            let encoded = serde_json::to_vec(&actions).unwrap();
+            let decoded: RawActions = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, actions);
+        }
+        assert!(serde_json::from_str::<RawActions>(r#"{"delay":"-1s"}"#).is_err());
+    }
 
     #[test]
     fn patch_headers_preserve_case_insensitive_duplicates() {
