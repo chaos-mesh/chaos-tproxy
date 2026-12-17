@@ -59,7 +59,7 @@ pub async fn get_config_from_opt(opt: &Opt) -> Result<Config> {
             let buffer = read_to_string(path_buf).await?;
             match path_buf.extension().and_then(|ext| ext.to_str()) {
                 Some("json") => serde_json::from_str(&buffer)?,
-                Some("yaml") => serde_yaml::from_str(&buffer)?,
+                Some("yaml") => yaml_serde::from_str(&buffer)?,
                 _ => return Err(anyhow!("invalid file extension")),
             }
         }
