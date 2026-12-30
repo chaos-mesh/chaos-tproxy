@@ -60,12 +60,18 @@ jobs:
 
   lifecycle:
     name: Lifecycle integration tests
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: llvm-tools-preview
       - name: Load lifecycle kernel modules
         run: |
           for module in br_netfilter nft_socket nft_tproxy \
@@ -85,15 +91,36 @@ jobs:
           skip-extraction: ${{ steps.cargo-cache.outputs.cache-hit == 'true' }}
       - name: Build lifecycle images
         run: |
-          make image
+          DOCKER_BUILDKIT=1 docker build --build-arg RUSTFLAGS="-C instrument-coverage" . -t chaos-mesh/tproxy
+          mkdir -p "${{ runner.temp }}/lifecycle-coverage"
+          docker run --rm --entrypoint cp -v "${{ runner.temp }}/lifecycle-coverage:/out" \
+            chaos-mesh/tproxy /tproxy /out/tproxy
           docker build -f tests/integrations/Dockerfile.lifecycle \
             --build-arg TPROXY_IMAGE=chaos-mesh/tproxy -t chaos-tproxy-lifecycle-test .
       - name: Run native nft lifecycle tests
+        env:
+          TPROXY_COVERAGE_DIR: ${{ runner.temp }}/lifecycle-coverage/raw
         run: bash tests/integrations/run_lifecycle.sh chaos-tproxy-lifecycle-test "${{ runner.temp }}/lifecycle-results/nft"
       - name: Run legacy fallback lifecycle tests
         env:
           TPROXY_TEST_BACKEND: legacy
+          TPROXY_COVERAGE_DIR: ${{ runner.temp }}/lifecycle-coverage/raw
         run: bash tests/integrations/run_lifecycle.sh chaos-tproxy-lifecycle-test "${{ runner.temp }}/lifecycle-results/legacy"
+      - name: Export lifecycle coverage
+        run: |
+          llvm_bin="$(rustc --print target-libdir)/../bin"
+          coverage_dir="${{ runner.temp }}/lifecycle-coverage"
+          "$llvm_bin/llvm-profdata" merge -sparse -o "$coverage_dir/lifecycle.profdata" "$coverage_dir"/raw/*.profraw
+          "$llvm_bin/llvm-cov" export --format=lcov --instr-profile="$coverage_dir/lifecycle.profdata" \
+            --path-equivalence=/tproxy-build,"$PWD" "$coverage_dir/tproxy" \
+            chaos-tproxy-controller/src chaos-tproxy-proxy/src \
+            | sed 's|^SF:/tproxy-build/|SF:|' > lifecycle-lcov.info
+      - name: Upload lifecycle coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: ./lifecycle-lcov.info
+          flags: lifecycle
+          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - name: Upload lifecycle logs
         if: always()
         uses: actions/upload-artifact@v4

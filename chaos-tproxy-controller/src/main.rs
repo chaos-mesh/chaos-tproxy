@@ -36,7 +36,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     if opt.proxy {
-        proxy_main(opt.ipc_path.clone().unwrap()).await?;
+        proxy_main(opt.ipc_path.expect("validated --ipc-path")).await?;
+        return Ok(());
     }
 
     if opt.input.is_some() {
@@ -58,10 +59,11 @@ async fn main() -> anyhow::Result<()> {
             result = signals.wait() => result,
             result = config_server.wait() => result,
         };
-        config_server.stop().await?;
-        wait_result?;
-
         // Tokio cannot cancel a pending blocking stdin read during runtime shutdown.
+        if let Err(error) = config_server.stop().await.and(wait_result) {
+            eprintln!("{error:#}");
+            exit(1);
+        }
         exit(0);
     }
     Ok(())

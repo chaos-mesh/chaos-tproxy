@@ -86,3 +86,39 @@ impl AsyncWrite for StdStream {
         Pin::new(&mut self.stdout).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepend_preserves_unread_bytes_in_wire_order() {
+        let mut stream = StdStream::new();
+        assert!(!stream.is_exhausted());
+        stream.prepend(Bytes::from_static(b"tail"));
+        assert!(!stream.is_exhausted());
+        stream.prepend(Bytes::from_static(b"head"));
+        stream.prepend(Bytes::new());
+        assert_eq!(stream.pending.as_ref(), b"headtail");
+    }
+
+    #[test]
+    fn pending_bytes_drain_before_eof_even_with_short_buffers() {
+        let mut stream = StdStream::new();
+        stream.prepend(Bytes::from_static(b"hello"));
+        stream.eof = true;
+        assert!(!stream.is_exhausted());
+
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        for (capacity, expected) in [(0, ""), (2, "he"), (4, "llo"), (4, "")] {
+            let mut storage = [0; 4];
+            let mut buf = ReadBuf::new(&mut storage[..capacity]);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read(&mut cx, &mut buf),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(buf.filled(), expected.as_bytes());
+        }
+        assert!(stream.is_exhausted());
+    }
+}

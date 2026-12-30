@@ -48,3 +48,30 @@ impl Service<Uri> for HttpConnector {
         Box::pin(self.clone().connect(dst))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use futures::task::noop_waker;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn ready_connector_propagates_socket_errors() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let connector = HttpConnector::new(addr, addr);
+        let mut service = connector.clone();
+        assert!(format!("{service:?}").contains(&connector.target.to_string()));
+        let waker = noop_waker();
+        assert!(matches!(
+            service.poll_ready(&mut Context::from_waker(&waker)),
+            Poll::Ready(Ok(()))
+        ));
+
+        // Port zero cannot accept connections, even when IP_TRANSPARENT is allowed.
+        let error = service
+            .call("http://localhost/".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(error.is::<std::io::Error>());
+    }
+}

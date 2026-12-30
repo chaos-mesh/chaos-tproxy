@@ -210,9 +210,41 @@ async fn stop_child(child: &mut Child) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn ready_child_ignoring_sigint_is_killed_and_reaped() {
+        let path = env::temp_dir().join(format!("{}.sock", Uuid::new_v4()));
+        let bootstrap = BootstrapServer::bind(path.clone(), &ProxyRawConfig::default()).unwrap();
+        // Give the child the bootstrap socket on stdin/stdout. Ready also
+        // tells us its SIGINT trap is installed, without a timing guess.
+        let socket = UnixStream::connect(path).unwrap();
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                r#"trap '' INT
+                cat >/dev/null
+                printf '"Ready"'
+                exec sleep 30 </dev/null >/dev/null"#,
+            ])
+            .stdin(OwnedFd::from(socket.try_clone().unwrap()))
+            .stdout(OwnedFd::from(socket))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let result = wait_for_startup(&mut child, &bootstrap, Duration::from_secs(2)).await;
+        bootstrap.clear().unwrap();
+        result.unwrap();
+        stop_child(&mut child).await.unwrap();
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+    }
 
     #[tokio::test]
     async fn early_child_exit_rejects_startup() {

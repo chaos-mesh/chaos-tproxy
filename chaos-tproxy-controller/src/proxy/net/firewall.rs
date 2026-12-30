@@ -282,6 +282,10 @@ fn unsupported(message: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+    use std::{env, fs};
+
     use super::*;
 
     #[test]
@@ -333,5 +337,256 @@ mod tests {
         ] {
             assert!(!unsupported(error));
         }
+    }
+
+    struct PathGuard(PathBuf);
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Only the child sees the shims. Never change the parallel test runner's
+    // PATH or let a missing shim fall through to a real firewall command.
+    fn with_shims(test: fn()) {
+        if env::var_os("TPROXY_TEST_SHIMS").is_some() {
+            return test();
+        }
+        let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let _guard = PathGuard(dir.clone());
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .current_dir(&dir)
+            .env("TPROXY_TEST_SHIMS", &dir)
+            .env("PATH", &dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && dir.join("calls").exists(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn shim(name: &str, body: &str) {
+        let script = format!("#!/bin/sh\nset -eu\necho \"{name} $*\" >> calls\n{body}\n");
+        fs::write(name, script).unwrap();
+        fs::set_permissions(name, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn take_calls() -> String {
+        let log = fs::read_to_string("calls").unwrap();
+        fs::write("calls", "").unwrap();
+        log
+    }
+
+    fn reject_batch(tool: &str, reason: &str) {
+        shim(
+            tool,
+            &format!("/bin/cat >/dev/null; echo '{reason}' >&2; exit 1"),
+        );
+    }
+
+    fn reject_nft_table(table: &str) {
+        shim(
+            "nft",
+            &format!(
+                r#"
+            /bin/cat > batch
+            read -r first < batch
+            if [ "$first" = '{table}' ]; then
+                echo 'Operation not supported' >&2
+                exit 1
+            fi"#
+            ),
+        );
+    }
+
+    fn install_outer(state: &mut Option<OuterNat>) -> Result<()> {
+        OuterNat::install(
+            state,
+            "ns-1",
+            "eth0",
+            7,
+            "02:00:00:00:00:04".parse().unwrap(),
+        )
+    }
+
+    #[test]
+    fn native_outer_nat_owns_one_table_and_tolerates_missing_table_on_clear() {
+        with_shims(|| {
+            shim("nft", "/bin/cat > rules");
+            let mut state = None;
+            install_outer(&mut state).unwrap();
+            assert!(matches!(&state, Some(OuterNat::Nft(table)) if table == "cm_tproxy_ns_1"));
+            let rules = fs::read_to_string("rules").unwrap();
+            assert!(rules.contains("meta iif 7 ether daddr set 02:00:00:00:00:04"));
+            assert_eq!(
+                install_outer(&mut state).unwrap_err().to_string(),
+                "outer NAT already installed"
+            );
+            let mut nat = state.unwrap();
+            nat.clear().unwrap();
+            assert_eq!(
+                take_calls(),
+                "nft -f -\nnft delete table bridge cm_tproxy_ns_1\n"
+            );
+            shim("nft", "echo 'No such file or directory' >&2; exit 1");
+            nat.clear().unwrap();
+            shim("nft", "echo 'Permission denied' >&2; exit 1");
+            assert!(nat
+                .clear()
+                .unwrap_err()
+                .to_string()
+                .contains("Permission denied"));
+        });
+    }
+
+    #[test]
+    fn permission_errors_stop_backend_selection() {
+        with_shims(|| {
+            reject_batch("nft", "Permission denied");
+            shim("ebtables-legacy", "exit 0");
+            let mut state = None;
+            assert!(install_outer(&mut state)
+                .unwrap_err()
+                .to_string()
+                .contains("Permission denied"));
+            assert!(state.is_none());
+            assert_eq!(take_calls(), "nft -f -\n");
+
+            assert!(inner()
+                .unwrap_err()
+                .to_string()
+                .contains("Permission denied"));
+            assert_eq!(take_calls(), "ip netns exec ns1 nft -f -\nnft -f -\n");
+        });
+    }
+
+    const FLUSH_AND_DELETE: &str = "ebtables-legacy -t nat -F tproxy-ns-1\n\
+                                    ebtables-legacy -t nat -X tproxy-ns-1\n";
+
+    #[test]
+    fn legacy_clear_retries_failed_unlink_before_deleting_the_chain() {
+        with_shims(|| {
+            // No nft executable on the isolated PATH.
+            shim("ebtables-legacy", r#"if [ "$3" = -D ]; then exit 1; fi"#);
+            let mut state = None;
+            install_outer(&mut state).unwrap();
+            let mut nat = state.unwrap();
+            assert!(matches!(&nat, OuterNat::Legacy(chain) if chain.linked));
+            assert!(nat.clear().is_err());
+            let unlink = "ebtables-legacy -t nat -D PREROUTING -i eth0 -j tproxy-ns-1\n";
+            assert!(take_calls().ends_with(unlink));
+            shim("ebtables-legacy", "exit 0");
+            nat.clear().unwrap();
+            assert_eq!(take_calls(), format!("{unlink}{FLUSH_AND_DELETE}"));
+        });
+    }
+
+    #[test]
+    fn failed_jump_install_only_cleans_up_the_unlinked_chain() {
+        with_shims(|| {
+            reject_batch("nft", "Operation not supported");
+            shim(
+                "ebtables-legacy",
+                r#"if [ "$4" = PREROUTING ]; then exit 1; fi"#,
+            );
+            let mut state = None;
+            assert!(install_outer(&mut state).is_err());
+            let mut nat = state.unwrap();
+            assert!(matches!(&nat, OuterNat::Legacy(chain) if !chain.linked));
+            assert!(take_calls().ends_with("-A PREROUTING -i eth0 -j tproxy-ns-1\n"));
+            nat.clear().unwrap();
+            assert_eq!(take_calls(), FLUSH_AND_DELETE);
+        });
+    }
+
+    fn inner() -> Result<()> {
+        shim(
+            "ip",
+            r#"
+            if [ "$1" = -n ]; then
+                echo '[{"address":"02:00:00:00:00:04"}]'
+            else
+                shift 3
+                exec "$@"
+            fi"#,
+        );
+        shim("sysctl", "exit 0");
+        install_inner("ns1", "br0", Some("80,443"), 12345, None)
+    }
+
+    #[test]
+    fn native_inner_installs_ipv4_and_bridge_rules_before_sysctls() {
+        with_shims(|| {
+            shim("nft", "/bin/cat >> rules");
+            inner().unwrap();
+            let rules = fs::read_to_string("rules").unwrap();
+            assert!(rules.contains("tcp dport {80, 443} jump intercept"));
+            assert!(rules.contains("ether daddr set 02:00:00:00:00:04 meta pkttype set host"));
+            let log = take_calls();
+            let commands: Vec<_> = log.lines().filter(|line| line.starts_with("ip ")).collect();
+            assert_eq!(commands, [
+                "ip netns exec ns1 nft -f -",
+                "ip -n ns1 -j link show dev br0",
+                "ip netns exec ns1 nft -f -",
+                "ip netns exec ns1 sysctl -e -w net.bridge.bridge-nf-call-iptables=0",
+                "ip netns exec ns1 sysctl -w net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.br0.send_redirects=0",
+            ]);
+        });
+    }
+
+    #[test]
+    fn ipv4_fallback_prefers_compat_then_legacy_and_reports_all_failures() {
+        with_shims(|| {
+            reject_nft_table("table ip cm_tproxy {");
+            shim("iptables-nft-restore", "/bin/cat > compat");
+            inner().unwrap();
+            let rules = fs::read_to_string("compat").unwrap();
+            assert!(rules.contains("--dports 80,443 -j TPROXY"));
+            assert!(!take_calls().contains("legacy"));
+
+            reject_batch("iptables-nft-restore", "Protocol not supported");
+            shim("iptables-legacy-restore", "/bin/cat > legacy");
+            inner().unwrap();
+            assert_eq!(fs::read_to_string("legacy").unwrap(), rules);
+
+            reject_batch("iptables-legacy-restore", "Table does not exist");
+            let error = inner().unwrap_err().to_string();
+            assert!(error.contains("nft: Operation not supported"));
+            assert!(error.contains("iptables-nft-restore: Protocol not supported"));
+            assert!(error.contains("iptables-legacy-restore: Table does not exist"));
+        });
+    }
+
+    #[test]
+    fn bridge_fallback_uses_broute_without_sysctl() {
+        with_shims(|| {
+            reject_nft_table("create table bridge cm_tproxy");
+            shim("ebtables-legacy", "exit 0");
+            inner().unwrap();
+            let log = take_calls();
+            assert!(log.contains("ip netns exec ns1 ebtables-legacy -t broute"));
+            assert!(!log.contains("sysctl"));
+        });
+    }
+
+    #[test]
+    fn bridge_mac_rejects_command_failure_and_bad_link_data() {
+        with_shims(|| {
+            for (script, message) in [
+                ("echo failed >&2; exit 1", "read proxy bridge: failed"),
+                ("echo '[{}]'", "missing proxy bridge MAC"),
+                (r#"echo '[{"address":"bad"}]'"#, "invalid proxy bridge MAC"),
+            ] {
+                shim("ip", script);
+                let error = bridge_mac("ns1", "br0").unwrap_err();
+                assert!(error.to_string().contains(message), "{}", error);
+            }
+        });
     }
 }
