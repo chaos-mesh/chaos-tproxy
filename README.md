@@ -1,5 +1,7 @@
 # chaos-tproxy
 
+[![codecov](https://codecov.io/gh/chaos-mesh/chaos-tproxy/branch/master/graph/badge.svg)](https://codecov.io/gh/chaos-mesh/chaos-tproxy)
+
 chaos-tproxy is a transparent HTTP fault injection proxy for Linux. It uses TPROXY to intercept IPv4 TCP traffic without application proxy settings. Rules can abort or delay HTTP requests and responses, replace fields, and merge JSON bodies.
 
 ## Requirements
