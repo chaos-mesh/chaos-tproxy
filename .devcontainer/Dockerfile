@@ -15,6 +15,7 @@ RUN --mount=type=cache,id=tproxy-dev-apt-trixie-${TARGETARCH},target=/var/cache/
         iptables \
         libpcap-dev \
         net-tools \
+        nftables \
         netbase \
         pkg-config \
         procps \

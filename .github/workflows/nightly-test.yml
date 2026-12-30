@@ -56,7 +56,8 @@ jobs:
           persist-credentials: false
       - name: Load lifecycle kernel modules
         run: |
-          for module in ebtable_nat ebtable_broute ebt_ip ebt_dnat ebt_redirect \
+          for module in br_netfilter nft_socket nft_tproxy \
+            ebtable_nat ebtable_broute ebt_ip ebt_dnat ebt_redirect \
             iptable_mangle xt_socket xt_TPROXY xt_multiport xt_tcpudp xt_mark; do
             sudo modprobe "$module"
           done
@@ -75,8 +76,12 @@ jobs:
           make image
           docker build -f tests/integrations/Dockerfile.lifecycle \
             --build-arg TPROXY_IMAGE=chaos-mesh/tproxy -t chaos-tproxy-lifecycle-test .
-      - name: Run lifecycle tests
-        run: bash tests/integrations/run_lifecycle.sh chaos-tproxy-lifecycle-test "${{ runner.temp }}/lifecycle-results"
+      - name: Run native nft lifecycle tests
+        run: bash tests/integrations/run_lifecycle.sh chaos-tproxy-lifecycle-test "${{ runner.temp }}/lifecycle-results/nft"
+      - name: Run legacy fallback lifecycle tests
+        env:
+          TPROXY_TEST_BACKEND: legacy
+        run: bash tests/integrations/run_lifecycle.sh chaos-tproxy-lifecycle-test "${{ runner.temp }}/lifecycle-results/legacy"
       - name: Upload lifecycle logs
         if: always()
         uses: actions/upload-artifact@v4

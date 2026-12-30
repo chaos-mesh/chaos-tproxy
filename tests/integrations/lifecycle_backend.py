@@ -1,4 +1,5 @@
 import json
+import sys
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -14,4 +15,5 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-HTTPServer(("0.0.0.0", 18080), Handler).serve_forever()
+port = int(sys.argv[1]) if len(sys.argv) > 1 else 18080
+HTTPServer(("0.0.0.0", port), Handler).serve_forever()

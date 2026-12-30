@@ -8,14 +8,17 @@ run_id="chaos-tproxy-lifecycle-$$"
 network="$run_id"
 backend="${run_id}-backend"
 current=""
-cases=$(docker run --rm --entrypoint python3 "$image" -c '
-import ast
-module = ast.parse(open("/tests/test_lifecycle.py").read())
-for node in module.body:
-    if isinstance(node, ast.ClassDef) and node.name == "LifecycleTests":
-        for member in node.body:
-            if isinstance(member, ast.FunctionDef) and member.name.startswith("test_"):
-                print(member.name)
+firewall="${TPROXY_TEST_BACKEND:-nft}"
+case "$firewall" in
+    nft|legacy) ;;
+    *) printf 'Unknown TPROXY_TEST_BACKEND: %s\n' "$firewall" >&2; exit 1 ;;
+esac
+cases=$(docker run --rm --workdir /tests -e "TPROXY_TEST_BACKEND=$firewall" "$image" -c '
+import unittest
+from test_lifecycle import LifecycleTests
+for name in unittest.defaultTestLoader.getTestCaseNames(LifecycleTests):
+    if not getattr(getattr(LifecycleTests, name), "__unittest_skip__", False):
+        print(name)
 ')
 if [ -z "$cases" ]; then
     printf 'No lifecycle tests found in %s\n' "$image" >&2
@@ -46,6 +49,7 @@ for case in $cases; do
     current="${run_id}-${case}"
     result=0
     docker run --rm --privileged --network "$network" --name "$current" \
+        -e "TPROXY_TEST_BACKEND=$firewall" \
         -e CHAOS_TPROXY_TEST_ISOLATED=1 -e "TPROXY_TEST_URL=http://${backend_ip}:18080/" \
         "$image" /tests/test_lifecycle.py "LifecycleTests.$case" > "$results/$case.log" 2>&1 || result=$?
     current=""
