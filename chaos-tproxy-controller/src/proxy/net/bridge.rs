@@ -588,7 +588,10 @@ pub fn execute_all(cmdvv: Vec<Vec<&str>>) -> Result<()> {
 
 pub fn execute(cmdv: Vec<&str>) -> Result<()> {
     tracing::trace!("{:?}", cmdv);
-    let (program, args) = cmdv.split_first().context("empty command")?;
+    let (program, args) = match cmdv.split_first() {
+        Some(parts) => parts,
+        None => return Ok(()),
+    };
     let out = Command::new(program)
         .args(args)
         .output()
@@ -744,8 +747,8 @@ mod tests {
     }
 
     #[test]
-    fn execute_rejects_empty_commands_and_reports_stderr() {
-        assert!(execute(vec![]).is_err());
+    fn execute_ignores_empty_command_and_reports_stderr() {
+        execute(vec![]).unwrap();
         let error = execute(vec!["sh", "-c", "echo denied >&2; exit 1"]).unwrap_err();
         assert!(error.to_string().ends_with("denied\n"));
     }

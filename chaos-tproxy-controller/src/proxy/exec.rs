@@ -32,14 +32,14 @@ struct Run {
 }
 
 impl Proxy {
-    pub async fn new(verbose: u8) -> Result<Self> {
-        let (conn, handle, _) = new_connection().context("open netlink connection")?;
+    pub async fn new(verbose: u8) -> Self {
+        let (conn, handle, _) = new_connection().unwrap();
         tokio::spawn(conn);
-        Ok(Self {
+        Self {
             verbose,
             rtnl_handle: handle,
             run: None,
-        })
+        }
     }
 
     pub async fn stop(&mut self) -> Result<()> {

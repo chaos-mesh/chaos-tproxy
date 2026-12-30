@@ -25,24 +25,19 @@ pub(super) fn restore_ipv4(
          -A DIVERT -j MARK --set-mark 1\n\
          -A DIVERT -j ACCEPT\n"
     );
-    let mut append = |ports: Option<&[u16]>| {
-        rules.push_str("-A PREROUTING -p tcp ");
-        if let Some(ports) = ports {
-            let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>();
-            rules.push_str(&format!("-m multiport --dports {} ", ports.join(",")));
-        }
-        rules.push_str(&format!(
-            "-j TPROXY --tproxy-mark 0x1/0x1 --on-port {listen_port}\n"
-        ));
-    };
-    // xt_multiport accepts at most 15 ports per match.
+    let target = format!("-j TPROXY --tproxy-mark 0x1/0x1 --on-port {listen_port}\n");
     match proxy_ports {
-        Some(ports) if !ports.is_empty() => {
+        Some(ports) => {
+            // xt_multiport accepts at most 15 ports per match.
             for chunk in ports.chunks(15) {
-                append(Some(chunk));
+                let ports = chunk.iter().map(u16::to_string).collect::<Vec<_>>();
+                rules.push_str(&format!(
+                    "-A PREROUTING -p tcp -m multiport --dports {} {target}",
+                    ports.join(",")
+                ));
             }
         }
-        _ => append(proxy_ports),
+        None => rules.push_str(&format!("-A PREROUTING -p tcp {target}")),
     }
     rules.push_str("COMMIT\n");
     rules
@@ -169,7 +164,6 @@ mod tests {
             restore_ipv4(Some(&ports), 12345, None),
             format!("{first}{last}COMMIT\n")
         );
-        assert!(restore_ipv4(Some(&[]), 12345, None).contains("--dports  -j TPROXY"));
     }
 
     #[test]

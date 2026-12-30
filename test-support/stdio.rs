@@ -34,6 +34,7 @@ fn cli_exit_status_and_output_streams() {
         assert_eq!(output.stdout.is_empty(), code != 0, "{args:?}");
         assert_eq!(stderr.is_empty(), code == 0, "{args:?}");
         match args {
+            [] => assert!(stderr.contains("config file is required")),
             ["--proxy"] => assert!(stderr.contains("--ipc-path") && !stderr.contains("panicked")),
             ["Cargo.toml"] => assert!(stderr.contains("invalid file extension")),
             _ => {}

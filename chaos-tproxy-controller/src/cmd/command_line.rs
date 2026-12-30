@@ -25,7 +25,7 @@ pub struct Opt {
     pub verbose: u8,
 
     /// Only run the sub proxy.
-    #[arg(long)]
+    #[arg(long, requires = "ipc_path")]
     pub proxy: bool,
 
     /// ipc path for sub proxy.
@@ -45,18 +45,10 @@ impl Opt {
 
     pub fn from_args_checked() -> Result<Self> {
         let opt = Self::try_parse()?;
-        opt.validate()?;
-        Ok(opt)
-    }
-
-    fn validate(&self) -> Result<()> {
-        if self.proxy && self.ipc_path.is_none() {
-            return Err(anyhow!("--proxy requires --ipc-path"));
-        }
-        if !self.interactive && !self.proxy && self.input.is_none() {
+        if !opt.interactive && !opt.proxy && opt.input.is_none() {
             return Err(anyhow!("config file is required when interactive mode and daemon mode is all disabled, use `-h | --help` for more details"));
         }
-        Ok(())
+        Ok(opt)
     }
 }
 
@@ -94,21 +86,15 @@ mod tests {
     }
 
     #[test]
-    fn validates_modes_and_proxy_socket() {
-        for args in [
-            &["tproxy"][..],
-            &["tproxy", "--proxy"],
-            &["tproxy", "--proxy", "-i"],
-        ] {
-            assert!(Opt::try_parse_from(args).unwrap().validate().is_err());
+    fn proxy_requires_ipc_path() {
+        for args in [&["tproxy", "--proxy"][..], &["tproxy", "--proxy", "-i"]] {
+            let error = Opt::try_parse_from(args).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
         }
-        for args in [
-            &["tproxy", "--proxy", "--ipc-path", "proxy.sock"][..],
-            &["tproxy", "-i"],
-            &["tproxy", "config.json"],
-        ] {
-            Opt::try_parse_from(args).unwrap().validate().unwrap();
-        }
+        Opt::try_parse_from(["tproxy", "--proxy", "--ipc-path", "proxy.sock"]).unwrap();
     }
 
     async fn load_file(extension: &str, content: &str) -> Result<Config> {

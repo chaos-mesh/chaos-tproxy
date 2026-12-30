@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
 
     if opt.input.is_some() {
         let cfg = get_config_from_opt(&opt).await?;
-        let mut proxy = Proxy::new(opt.verbose).await?;
+        let mut proxy = Proxy::new(opt.verbose).await;
         let mut signals = Signals::from_kinds(&[SignalKind::interrupt(), SignalKind::terminate()])?;
         proxy.reload(cfg.proxy_config).await?;
         signals.wait().await?;
@@ -51,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if opt.interactive {
-        let mut config_server = ConfigServer::new(Proxy::new(opt.verbose).await?);
+        let mut config_server = ConfigServer::new(Proxy::new(opt.verbose).await);
         let mut signals = Signals::from_kinds(&[SignalKind::interrupt(), SignalKind::terminate()])?;
         config_server.serve_interactive();
 

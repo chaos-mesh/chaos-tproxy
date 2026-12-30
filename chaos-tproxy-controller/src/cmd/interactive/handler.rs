@@ -168,7 +168,7 @@ mod tests {
 
     #[tokio::test]
     async fn service_checks_method_and_body_before_reloading() {
-        let mut service = ConfigService(Arc::new(Mutex::new(Proxy::new(0).await.unwrap())));
+        let mut service = ConfigService(Arc::new(Mutex::new(Proxy::new(0).await)));
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         assert!(matches!(service.poll_ready(&mut cx), Poll::Ready(Ok(()))));
         for (method, body, status) in [
@@ -186,13 +186,13 @@ mod tests {
 
     #[tokio::test]
     async fn wait_before_serving_is_a_noop() {
-        let mut server = ConfigServer::new(Proxy::new(0).await.unwrap());
+        let mut server = ConfigServer::new(Proxy::new(0).await);
         server.wait().await.unwrap();
     }
 
     #[tokio::test]
     async fn stop_cancels_an_incomplete_put_without_waiting_for_eof() {
-        let mut server = ConfigServer::new(Proxy::new(0).await.unwrap());
+        let mut server = ConfigServer::new(Proxy::new(0).await);
         let mut service = ConfigService(server.proxy.clone());
         let (mut sender, body) = Body::channel();
         let mut request = service.call(Request::put("/").body(body).unwrap());
