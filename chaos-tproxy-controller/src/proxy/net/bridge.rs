@@ -1,14 +1,17 @@
+use std::convert::TryInto;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use default_net::{self, Gateway};
+use futures::TryStreamExt;
 use iproute2_rs::ip::iproute::del_routes;
 use libarp::interfaces::Interface;
 use pnet::datalink::NetworkInterface;
 use pnet::ipnetwork::{IpNetwork, Ipv4Network};
+use rtnetlink::packet::address::Nla as AddressNla;
 use rtnetlink::packet::route::Nla;
-use rtnetlink::packet::RouteMessage;
+use rtnetlink::packet::{AddressMessage, RouteMessage};
 use rtnetlink::Handle;
 use uuid::Uuid;
 
@@ -47,6 +50,7 @@ struct RestoreState {
     gateway: Option<(String, String)>,
     dns_saved: bool,
     address_removed: bool,
+    broadcast: Option<String>,
     address_to_announce: Option<Ipv4Addr>,
     namespace_created: bool,
     bridge_created: bool,
@@ -120,6 +124,13 @@ impl NetEnv {
         let arp_filter_br1 = format!("net.ipv4.conf.{}.arp_filter=1", self.bridge1);
         let arp_filter_v1 = format!("net.ipv4.conf.{}.arp_filter=1", self.veth1);
         let arp_filter_dev = format!("net.ipv4.conf.{}.arp_filter=1", self.device);
+        let addresses = handle
+            .address()
+            .get()
+            .execute()
+            .try_collect::<Vec<_>>()
+            .await?;
+        self.restore.broadcast = ipv4_broadcast(&addresses, self.device_index, net)?;
         self.restore.baseline_routes = get_routes_noblock(handle).await?;
         execute(bash_c(save_dns))?;
         self.restore.dns_saved = true;
@@ -173,7 +184,7 @@ impl NetEnv {
         retain_displaced_routes(&mut self.restore.displaced_routes, &current);
 
         let cmdvv = vec![
-            ip_address("add", &self.ip, &self.veth4),
+            self.add_address(&self.veth4),
             arp_set(&gateway_ip_s, &gateway_mac_s, &self.veth1),
             arp_set(&gateway_ip_s, &gateway_mac_s, &self.veth4),
             ip_netns(
@@ -273,6 +284,10 @@ impl NetEnv {
         Ok(())
     }
 
+    fn add_address<'a>(&'a self, device: &'a str) -> Vec<&'a str> {
+        ip_address_add(&self.ip, self.restore.broadcast.as_deref(), device)
+    }
+
     pub fn install_outer_nat(&mut self, destination_mac: String) -> Result<()> {
         if self.restore.outer_nat_chain.is_some() {
             return Err(anyhow!("outer NAT chain is already installed"));
@@ -337,7 +352,7 @@ impl NetEnv {
                 let restore_address = async {
                     let address = self.ip.parse::<Ipv4Network>()?;
                     let before = get_routes_noblock(handle).await?;
-                    execute(ip_address("add", &self.ip, &self.device))?;
+                    execute(self.add_address(&self.device))?;
                     self.restore.address_removed = false;
                     self.restore.generated_address_route =
                         generated_address_route(&before, address, self.device_index);
@@ -490,6 +505,19 @@ pub fn ip_address<'a>(action: &'a str, address: &'a str, device: &'a str) -> Vec
     vec!["ip", "address", action, address, "dev", device]
 }
 
+fn ip_address_add<'a>(
+    address: &'a str,
+    broadcast: Option<&'a str>,
+    device: &'a str,
+) -> Vec<&'a str> {
+    match broadcast {
+        Some(broadcast) => vec![
+            "ip", "address", "add", address, "brd", broadcast, "dev", device,
+        ],
+        None => ip_address("add", address, device),
+    }
+}
+
 pub fn ip_route_add<'a>(target: &'a str, gateway_ip: &'a str, device: &'a str) -> Vec<&'a str> {
     vec![
         "ip", "route", "add", target, "via", gateway_ip, "dev", device, "proto", "kernel", "onlink",
@@ -515,6 +543,35 @@ pub fn get_ipv4(device: &NetworkInterface) -> Option<String> {
         }
     }
     None
+}
+
+fn ipv4_broadcast(
+    addresses: &[AddressMessage],
+    index: u32,
+    address: Ipv4Network,
+) -> Result<Option<String>> {
+    // IFA_ADDRESS can be the peer. Only IFA_LOCAL identifies our address.
+    let entry = addresses
+        .iter()
+        .find(|entry| {
+            entry.header.index == index
+                && entry.header.family == libc::AF_INET as u8
+                && entry.header.prefix_len == address.prefix()
+                && entry.nlas.iter().any(|attr| {
+                    matches!(attr, AddressNla::Local(ip) if ip.as_slice() == address.ip().octets())
+                })
+        })
+        .with_context(|| format!("IPv4 address {address} not found on interface {index}"))?;
+    for attr in &entry.nlas {
+        if let AddressNla::Broadcast(bytes) = attr {
+            let octets: [u8; 4] = bytes
+                .as_slice()
+                .try_into()
+                .context("invalid IPv4 broadcast")?;
+            return Ok(Some(Ipv4Addr::from(octets).to_string()));
+        }
+    }
+    Ok(None)
 }
 
 pub fn execute_all(cmdvv: Vec<Vec<&str>>) -> Result<()> {
@@ -594,7 +651,71 @@ fn select_default_interface(
 mod tests {
     use pnet::datalink::NetworkInterface;
 
-    use super::{cleanup_command, execute, select_default_interface};
+    use super::{
+        cleanup_command, execute, ip_address_add, ipv4_broadcast, select_default_interface,
+        AddressMessage, AddressNla,
+    };
+
+    fn ipv4_entry(nlas: Vec<AddressNla>) -> AddressMessage {
+        let mut entry = AddressMessage::default();
+        entry.header.family = libc::AF_INET as u8;
+        entry.header.index = 2;
+        entry.header.prefix_len = 24;
+        entry.nlas = nlas;
+        entry
+    }
+
+    #[test]
+    fn broadcast_belongs_to_the_selected_local_ipv4() {
+        let address = "192.0.2.4/24".parse().unwrap();
+        let entries = [
+            ipv4_entry(vec![
+                AddressNla::Address(vec![192, 0, 2, 4]),
+                AddressNla::Local(vec![192, 0, 2, 5]),
+            ]),
+            ipv4_entry(vec![
+                AddressNla::Address(vec![192, 0, 2, 5]),
+                AddressNla::Broadcast(vec![192, 0, 2, 99]),
+                AddressNla::Local(vec![192, 0, 2, 4]),
+            ]),
+        ];
+        assert_eq!(
+            ipv4_broadcast(&entries, 2, address).unwrap().as_deref(),
+            Some("192.0.2.99")
+        );
+        assert!(ipv4_broadcast(&entries, 1, address).is_err());
+        assert!(ipv4_broadcast(&entries, 2, "192.0.2.4/25".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn missing_broadcast_is_distinct_from_invalid_broadcast() {
+        let address = "192.0.2.4/24".parse().unwrap();
+        let mut entries = [ipv4_entry(vec![AddressNla::Local(vec![192, 0, 2, 4])])];
+        assert_eq!(ipv4_broadcast(&entries, 2, address).unwrap(), None);
+        entries[0].nlas.push(AddressNla::Broadcast(vec![192, 0, 2]));
+        assert!(ipv4_broadcast(&entries, 2, address).is_err());
+    }
+
+    #[test]
+    fn ip_address_add_includes_broadcast_only_when_present() {
+        assert_eq!(
+            ip_address_add("192.0.2.4/24", Some("192.0.2.255"), "eth0"),
+            vec![
+                "ip",
+                "address",
+                "add",
+                "192.0.2.4/24",
+                "brd",
+                "192.0.2.255",
+                "dev",
+                "eth0",
+            ]
+        );
+        assert_eq!(
+            ip_address_add("192.0.2.4/24", None, "eth0"),
+            vec!["ip", "address", "add", "192.0.2.4/24", "dev", "eth0"]
+        );
+    }
 
     #[test]
     fn command_failure_without_stderr_is_not_success() {
