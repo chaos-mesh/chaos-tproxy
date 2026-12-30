@@ -18,21 +18,34 @@ pub(super) fn restore_ipv4(
             )
         })
         .unwrap_or_default();
-    let ports = proxy_ports
-        .map(|ports| {
-            let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>();
-            format!("-m multiport --dports {} ", ports.join(","))
-        })
-        .unwrap_or_default();
-    format!(
+    let mut rules = format!(
         "*mangle\n\
          :DIVERT - [0:0]\n\
          {bypass}-A PREROUTING -p tcp -m socket -j DIVERT\n\
          -A DIVERT -j MARK --set-mark 1\n\
-         -A DIVERT -j ACCEPT\n\
-         -A PREROUTING -p tcp {ports}-j TPROXY --tproxy-mark 0x1/0x1 --on-port {listen_port}\n\
-         COMMIT\n"
-    )
+         -A DIVERT -j ACCEPT\n"
+    );
+    let mut append = |ports: Option<&[u16]>| {
+        rules.push_str("-A PREROUTING -p tcp ");
+        if let Some(ports) = ports {
+            let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>();
+            rules.push_str(&format!("-m multiport --dports {} ", ports.join(",")));
+        }
+        rules.push_str(&format!(
+            "-j TPROXY --tproxy-mark 0x1/0x1 --on-port {listen_port}\n"
+        ));
+    };
+    // xt_multiport accepts at most 15 ports per match.
+    match proxy_ports {
+        Some(ports) if !ports.is_empty() => {
+            for chunk in ports.chunks(15) {
+                append(Some(chunk));
+            }
+        }
+        _ => append(proxy_ports),
+    }
+    rules.push_str("COMMIT\n");
+    rules
 }
 
 pub(super) fn legacy_broute(netns: &str) -> Vec<&str> {
@@ -124,6 +137,40 @@ impl OuterNatChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_broute_bypasses_ssh_in_both_directions() {
+        assert_eq!(
+            legacy_broute("ns1"),
+            "ip netns exec ns1 ebtables-legacy -t broute -A BROUTING -p IPv4 --ip-proto 6 \
+             --ip-dport ! 22 --ip-sport ! 22 -j redirect --redirect-target DROP"
+                .split_whitespace()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn multiport_rules_split_at_fifteen_ports_in_one_transaction() {
+        let ports: Vec<_> = (1..=16).collect();
+        let first = "*mangle\n\
+                     :DIVERT - [0:0]\n\
+                     -A PREROUTING -p tcp -m socket -j DIVERT\n\
+                     -A DIVERT -j MARK --set-mark 1\n\
+                     -A DIVERT -j ACCEPT\n\
+                     -A PREROUTING -p tcp -m multiport --dports 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+                     -j TPROXY --tproxy-mark 0x1/0x1 --on-port 12345\n";
+        let last = "-A PREROUTING -p tcp -m multiport --dports 16 \
+                    -j TPROXY --tproxy-mark 0x1/0x1 --on-port 12345\n";
+        assert_eq!(
+            restore_ipv4(Some(&ports[..15]), 12345, None),
+            format!("{first}COMMIT\n")
+        );
+        assert_eq!(
+            restore_ipv4(Some(&ports), 12345, None),
+            format!("{first}{last}COMMIT\n")
+        );
+        assert!(restore_ipv4(Some(&[]), 12345, None).contains("--dports  -j TPROXY"));
+    }
 
     #[test]
     fn iptables_restore_preserves_bypass_and_port_selection() {

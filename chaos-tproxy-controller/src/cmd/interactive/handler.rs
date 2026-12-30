@@ -1,6 +1,5 @@
 use std::convert::TryInto;
 use std::future::Future;
-use std::ops::DerefMut;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -85,15 +84,13 @@ impl ConfigServer {
     }
 
     pub async fn stop(mut self) -> anyhow::Result<()> {
-        let mut proxy = self.proxy.lock().await;
-        proxy.stop().await?;
+        // Cancel incomplete requests before stopping the proxy, even if stdin stays open.
         if let Some(sender) = self.sender.take() {
             let _ = sender.send(());
-        };
-        if let Some(handler) = self.task.take() {
-            let _ = handler.await?;
         }
-        Ok(())
+        let result = self.wait().await;
+        self.proxy.lock().await.stop().await?;
+        result
     }
 }
 
@@ -114,7 +111,10 @@ impl ConfigService {
     }
 
     #[instrument]
-    async fn handle(proxy: &mut Proxy, request: Request<Body>) -> anyhow::Result<Response<Body>> {
+    async fn handle(
+        proxy: Arc<Mutex<Proxy>>,
+        request: Request<Body>,
+    ) -> anyhow::Result<Response<Body>> {
         if request.method() != Method::PUT {
             return Ok(Response::builder()
                 .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -130,7 +130,7 @@ impl ConfigService {
             Ok(c) => c,
         };
 
-        if let Err(error) = proxy.reload(config.proxy_config).await {
+        if let Err(error) = proxy.lock().await.reload(config.proxy_config).await {
             tracing::error!("proxy reload failed: {error:#}");
             return Ok(Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -156,7 +156,60 @@ impl Service<Request<Body>> for ConfigService {
 
     #[inline]
     fn call(&mut self, request: Request<Body>) -> Self::Future {
-        let handler = self.0.clone();
-        Box::pin(async move { Self::handle(handler.lock().await.deref_mut(), request).await })
+        Box::pin(Self::handle(self.0.clone(), request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn service_checks_method_and_body_before_reloading() {
+        let mut service = ConfigService(Arc::new(Mutex::new(Proxy::new(0).await.unwrap())));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(matches!(service.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        for (method, body, status) in [
+            (Method::GET, "", StatusCode::METHOD_NOT_ALLOWED),
+            (Method::PUT, "{", StatusCode::BAD_REQUEST),
+            (Method::PUT, "{}", StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(service.call(request).await.unwrap().status(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_before_serving_is_a_noop() {
+        let mut server = ConfigServer::new(Proxy::new(0).await.unwrap());
+        server.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_an_incomplete_put_without_waiting_for_eof() {
+        let mut server = ConfigServer::new(Proxy::new(0).await.unwrap());
+        let mut service = ConfigService(server.proxy.clone());
+        let (mut sender, body) = Body::channel();
+        let mut request = service.call(Request::put("/").body(body).unwrap());
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(server.proxy.try_lock().is_ok());
+
+        let shutdown = server.rx.take().unwrap();
+        server.task = Some(tokio::spawn(async move {
+            select! {
+                _ = shutdown => Ok(()),
+                _ = request => panic!("PUT completed before body EOF"),
+            }
+        }));
+        tokio::time::timeout(Duration::from_secs(2), server.stop())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sender.send_data("{}".into()).await.is_err());
     }
 }

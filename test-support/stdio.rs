@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{ensure, Context as _};
 use hyper::client::conn::Builder;
 use hyper::{Body, Request, StatusCode, Version};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
@@ -17,15 +17,60 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
 fn cli_exit_status_and_output_streams() {
-    for (arg, code) in [("--help", 0), ("--version", 0), ("--unknown-option", 1)] {
+    for (args, code) in [
+        (&["--help"][..], 0),
+        (&["--version"], 0),
+        (&["--unknown-option"], 1),
+        (&[], 1),
+        (&["--proxy"], 1),
+        (&["Cargo.toml"], 1),
+    ] {
         let output = std::process::Command::new(BINARY)
-            .arg(arg)
+            .args(args)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(code), "{arg}");
-        assert_eq!(output.stdout.is_empty(), code != 0, "{arg}");
-        assert_eq!(output.stderr.is_empty(), code == 0, "{arg}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {stderr}");
+        assert_eq!(output.stdout.is_empty(), code != 0, "{args:?}");
+        assert_eq!(stderr.is_empty(), code == 0, "{args:?}");
+        match args {
+            ["--proxy"] => assert!(stderr.contains("--ipc-path") && !stderr.contains("panicked")),
+            ["Cargo.toml"] => assert!(stderr.contains("invalid file extension")),
+            _ => {}
+        }
     }
+}
+
+#[tokio::test]
+async fn sigterm_during_partial_put_exits_with_stdin_still_open() {
+    let mut child = Command::new(BINARY)
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // Keep stdin out of Child::wait, which would otherwise close it.
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let headers = b"PUT / HTTP/1.1\r\nHost: localhost\r\n\
+                    Content-Length: 2\r\nExpect: 100-continue\r\n\r\n";
+    stdin.write_all(headers).await.unwrap();
+    // Hyper sends Continue once the handler starts reading the body.
+    const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut reply = [0; CONTINUE.len()];
+    timeout(TIMEOUT, stdout.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, CONTINUE);
+    stdin.write_all(b"{").await.unwrap();
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+        0
+    );
+    let status = timeout(TIMEOUT, child.wait()).await.unwrap().unwrap();
+    assert_eq!(status.code(), Some(0));
 }
 
 struct ChildIo {

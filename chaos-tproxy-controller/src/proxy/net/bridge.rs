@@ -588,17 +588,9 @@ pub fn execute_all(cmdvv: Vec<Vec<&str>>) -> Result<()> {
 
 pub fn execute(cmdv: Vec<&str>) -> Result<()> {
     tracing::trace!("{:?}", cmdv);
-    let mut iter = cmdv.iter();
-    let mut cmd = match iter.next() {
-        None => {
-            return Ok(());
-        }
-        Some(s) => Command::new(s),
-    };
-    for s in iter {
-        cmd.arg(*s);
-    }
-    let out = cmd
+    let (program, args) = cmdv.split_first().context("empty command")?;
+    let out = Command::new(program)
+        .args(args)
         .output()
         .context(format!("cmd output meet error : {:?}", cmdv))?;
     if !out.stdout.is_empty() {
@@ -657,8 +649,9 @@ mod tests {
     use pnet::datalink::NetworkInterface;
 
     use super::{
-        cleanup_command, execute, ip_address_add, ipv4_broadcast, select_default_interface,
-        AddressMessage, AddressNla,
+        cleanup_command, execute, execute_all, get_ipv4, ip_address_add, ip_link_add_veth_peer,
+        ip_netns, ip_route_add, ipv4_broadcast, select_default_interface, AddressMessage,
+        AddressNla,
     };
 
     fn ipv4_entry(nlas: Vec<AddressNla>) -> AddressMessage {
@@ -720,6 +713,56 @@ mod tests {
             ip_address_add("192.0.2.4/24", None, "eth0"),
             ["ip", "address", "add", "192.0.2.4/24", "dev", "eth0"]
         );
+    }
+
+    #[test]
+    fn namespace_commands_keep_veth_endpoints_and_onlink_route_in_place() {
+        let args = |cmd: &'static str| cmd.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(
+            ip_link_add_veth_peer("a", Some("ns1"), "b", Some("ns2")),
+            args("ip link add a netns ns1 type veth peer b netns ns2")
+        );
+        assert_eq!(
+            ip_link_add_veth_peer("host", None, "peer0", Some("ns1")),
+            args("ip link add host type veth peer peer0 netns ns1")
+        );
+        assert_eq!(
+            ip_netns("ns1", ip_route_add("default", "192.0.2.1", "br0")),
+            args(
+                "ip netns exec ns1 ip route add default via 192.0.2.1 dev br0 proto kernel onlink"
+            )
+        );
+    }
+
+    #[test]
+    fn ipv4_preserves_the_first_host_address_and_prefix() {
+        let mut device = interface(1, "eth0", &["fe80::1/64"], 0);
+        assert_eq!(get_ipv4(&device), None);
+        device.ips.push("192.0.2.7/27".parse().unwrap());
+        device.ips.push("198.51.100.1/24".parse().unwrap());
+        assert_eq!(get_ipv4(&device).as_deref(), Some("192.0.2.7/27"));
+    }
+
+    #[test]
+    fn execute_rejects_empty_commands_and_reports_stderr() {
+        assert!(execute(vec![]).is_err());
+        let error = execute(vec!["sh", "-c", "echo denied >&2; exit 1"]).unwrap_err();
+        assert!(error.to_string().ends_with("denied\n"));
+    }
+
+    #[test]
+    fn execute_all_stops_at_the_first_failure() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let log = path.to_str().unwrap();
+        let result = execute_all(vec![
+            vec!["sh", "-c", r#"echo first >> "$1""#, "sh", log],
+            vec!["sh", "-c", r#"echo second >> "$1"; exit 1"#, "sh", log],
+            vec!["sh", "-c", r#"echo third >> "$1""#, "sh", log],
+        ]);
+        let output = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+        assert_eq!(output, "first\nsecond\n");
     }
 
     #[test]
