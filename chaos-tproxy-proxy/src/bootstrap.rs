@@ -99,8 +99,6 @@ impl StartupCompletion {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::oneshot;
-
     use super::*;
 
     #[tokio::test]
@@ -112,25 +110,19 @@ mod tests {
             ..Default::default()
         };
         let server = BootstrapServer::bind(path.clone(), &config).unwrap();
-        let (received_tx, received_rx) = oneshot::channel();
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let client = tokio::spawn(async move {
-            let (received, completion) = receive(&path).await.unwrap();
-            received_tx.send(received).unwrap();
-            ready_rx.await.unwrap();
-            completion.ready().await.unwrap();
-        });
         let ready = server.wait_ready(Duration::from_secs(1));
         tokio::pin!(ready);
-        tokio::select! {
+        let (received, completion) = tokio::select! {
             result = &mut ready => panic!("returned before acknowledgement: {:?}", result),
-            received = received_rx => assert_eq!(received.unwrap(), config),
-        }
-        ready_tx.send(()).unwrap();
-        ready.await.unwrap();
-        client.await.unwrap();
+            received = receive(&path) => received.unwrap(),
+        };
+        assert_eq!(received, config);
+
+        let (result, sent) = tokio::join!(ready, completion.ready());
+        sent.unwrap();
+        result.unwrap();
         server.clear().unwrap();
-        assert!(!dir.path().join("bootstrap.sock").exists());
+        assert!(!path.exists());
     }
 
     #[tokio::test]
@@ -138,35 +130,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bootstrap.sock");
         let server = BootstrapServer::bind(path.clone(), &RawConfig::default()).unwrap();
-        let client = tokio::spawn(async move {
+        let (result, sent) = tokio::join!(server.wait_ready(Duration::from_secs(1)), async {
             let (_, completion) = receive(&path).await.unwrap();
-            completion.failed(&anyhow!("invalid method")).await.unwrap();
+            completion.failed(&anyhow!("invalid method")).await
         });
-        let error = server.wait_ready(Duration::from_secs(1)).await.unwrap_err();
+        sent.unwrap();
+        let error = result.unwrap_err();
         assert_eq!(error.to_string(), "proxy startup failed: invalid method");
-        client.await.unwrap();
     }
 
     #[tokio::test]
     async fn closed_and_malformed_replies_are_failures() {
-        for reply in [b"".as_slice(), b"not json".as_slice()] {
+        for (reply, expected) in [
+            (
+                b"".as_slice(),
+                "proxy closed bootstrap socket before reporting readiness",
+            ),
+            (b"not json".as_slice(), "invalid proxy startup reply"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("bootstrap.sock");
             let server = BootstrapServer::bind(path.clone(), &RawConfig::default()).unwrap();
-            let client = tokio::spawn(async move {
+            let (result, sent) = tokio::join!(server.wait_ready(Duration::from_secs(1)), async {
                 let (_, mut completion) = receive(&path).await.unwrap();
-                completion.0.write_all(reply).await.unwrap();
+                completion.0.write_all(reply).await
             });
-            let error = server.wait_ready(Duration::from_secs(1)).await.unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                if reply.is_empty() {
-                    "proxy closed bootstrap socket before reporting readiness"
-                } else {
-                    "invalid proxy startup reply"
-                }
-            );
-            client.await.unwrap();
+            sent.unwrap();
+            assert_eq!(result.unwrap_err().to_string(), expected);
         }
     }
 

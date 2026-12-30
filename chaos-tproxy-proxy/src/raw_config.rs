@@ -464,8 +464,8 @@ mod tests {
 
     #[test]
     fn tls_config_rejects_mixed_valid_and_invalid_ca_bundle() {
-        for bundle in [[CERT, INVALID_CA].concat(), [INVALID_CA, CERT].concat()].iter() {
-            assert!(TLSConfig::try_from(tls_raw_config(Some(bundle.clone()))).is_err());
+        for bundle in [[CERT, INVALID_CA].concat(), [INVALID_CA, CERT].concat()] {
+            assert!(TLSConfig::try_from(tls_raw_config(Some(bundle))).is_err());
         }
     }
 
