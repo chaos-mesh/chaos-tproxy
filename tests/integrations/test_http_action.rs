@@ -1,17 +1,15 @@
 use chaos_tproxy_proxy::handler::http::action::{apply_request_action, Actions, ReplaceAction};
 use http::header::CONTENT_LENGTH;
 use http::HeaderMap;
-use hyper::{Body, Client, Method, Request};
+use hyper::{Body, Client, Request};
 
 #[tokio::test]
 #[ignore]
 async fn test_http_content_length_replace() {
     let client = Client::new();
-    let data = serde_json::to_string("Hallo").unwrap();
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("http://127.0.0.1:8080/set-body")
-        .body(Body::from(data.clone()))
+    let data = r#""Hallo""#;
+    let req = Request::post("http://127.0.0.1:8080/set-body")
+        .body(Body::from(data))
         .unwrap();
 
     let mut headers = HeaderMap::new();
@@ -34,6 +32,6 @@ async fn test_http_content_length_replace() {
     };
 
     let req = apply_request_action(req, &actions).await.unwrap();
-    let err = client.request(req).await.err().unwrap();
+    let err = client.request(req).await.unwrap_err();
     assert!(err.is_incomplete_message());
 }

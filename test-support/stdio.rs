@@ -79,70 +79,74 @@ async fn http2_configuration_errors_preserve_connection_and_stdin_eof_exits() {
     let mut stderr = child.stderr.take().unwrap();
     let stderr_reader = tokio::spawn(async move {
         let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).await.map(|_| bytes)
+        stderr.read_to_end(&mut bytes).await.unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
     });
-    let mut driver = None;
 
     let requests: anyhow::Result<()> = async {
         let (mut sender, connection) =
             timeout(TIMEOUT, Builder::new().http2_only(true).handshake(io))
                 .await
                 .context("HTTP/2 handshake timed out")??;
-        driver = Some(tokio::spawn(connection));
-
-        for (json, expected_status) in [
-            ("{}", StatusCode::OK),
-            (r#""notconfig""#, StatusCode::BAD_REQUEST),
-            ("{}", StatusCode::OK),
-        ] {
-            timeout(TIMEOUT, async {
-                let request = Request::put("http://localhost/")
-                    .header("content-type", "application/json")
-                    .body(Body::from(json))?;
-                let response = sender.send_request(request).await?;
-                ensure!(response.version() == Version::HTTP_2, "expected HTTP/2");
-                ensure!(
-                    response.status() == expected_status,
-                    "PUT {json} returned {}, expected {expected_status}",
-                    response.status()
-                );
-                let body = hyper::body::to_bytes(response.into_body()).await?;
-                if expected_status == StatusCode::BAD_REQUEST {
+        let driver = tokio::spawn(connection);
+        let result = async {
+            for (json, expected_status) in [
+                ("{}", StatusCode::OK),
+                (r#""notconfig""#, StatusCode::BAD_REQUEST),
+                ("{}", StatusCode::OK),
+            ] {
+                timeout(TIMEOUT, async {
+                    let request = Request::put("http://localhost/")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json))?;
+                    let response = sender.send_request(request).await?;
+                    ensure!(response.version() == Version::HTTP_2, "expected HTTP/2");
                     ensure!(
-                        String::from_utf8_lossy(&body).contains("invalid type"),
-                        "missing configuration error in {body:?}"
+                        response.status() == expected_status,
+                        "PUT {json} returned {}, expected {expected_status}",
+                        response.status()
                     );
-                } else {
-                    ensure!(
-                        body.is_empty(),
-                        "unexpected successful response body {body:?}"
-                    );
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .with_context(|| format!("PUT {json} timed out"))??;
+                    let body = hyper::body::to_bytes(response.into_body()).await?;
+                    if expected_status == StatusCode::BAD_REQUEST {
+                        ensure!(
+                            String::from_utf8_lossy(&body).contains("invalid type"),
+                            "missing configuration error in {body:?}"
+                        );
+                    } else {
+                        ensure!(
+                            body.is_empty(),
+                            "unexpected successful response body {body:?}"
+                        );
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .with_context(|| format!("PUT {json} timed out"))??;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        driver.abort();
+        let _ = driver.await;
+        result
     }
     .await;
 
-    if let Some(driver) = driver {
-        driver.abort();
-        let _ = driver.await;
-    }
-    if requests.is_err() {
+    if let Err(error) = requests {
         child.kill().await.unwrap();
+        panic!("{error:#}\nstderr:\n{}", stderr_reader.await.unwrap());
     }
-    let exited = timeout(TIMEOUT, child.wait()).await;
-    if exited.is_err() {
-        child.kill().await.unwrap();
-    }
-    let stderr = stderr_reader.await.unwrap().unwrap();
-    let stderr = String::from_utf8_lossy(&stderr);
-    requests.unwrap_or_else(|error| panic!("{:#}\nstderr:\n{}", error, stderr));
-    let status = exited
-        .unwrap_or_else(|_| panic!("stdin EOF did not stop the process\nstderr:\n{}", stderr))
-        .unwrap();
+    let status = match timeout(TIMEOUT, child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            child.kill().await.unwrap();
+            panic!(
+                "stdin EOF did not stop the process\nstderr:\n{}",
+                stderr_reader.await.unwrap()
+            );
+        }
+    };
+    let stderr = stderr_reader.await.unwrap();
+    let status = status.unwrap();
     assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
 }
