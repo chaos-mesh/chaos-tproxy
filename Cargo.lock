@@ -138,7 +138,7 @@ checksum = "baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd"
 
 [[package]]
 name = "chaos-tproxy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arp-toolkit",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "chaos-tproxy-controller"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arp-toolkit",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "chaos-tproxy-proxy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64",
