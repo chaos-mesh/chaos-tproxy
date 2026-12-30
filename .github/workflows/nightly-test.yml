@@ -19,6 +19,9 @@ env:
 
 jobs:
   test:
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -27,11 +30,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ubuntu-24.04
           cache-bin: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
@@ -41,8 +47,14 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build
         run: cargo build --locked --workspace --verbose
-      - name: Test
-        run: cargo test --locked --workspace
+      - name: Test with coverage
+        run: cargo llvm-cov --locked --workspace --ignore-filename-regex '(^|/)test-support/' --lcov --output-path lcov.info
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: ./lcov.info
+          flags: unit
+          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - name: HTTP integration test
         run: bash tests/http/run_http_test.sh
 

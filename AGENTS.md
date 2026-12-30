@@ -46,6 +46,12 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
+For workspace coverage, install the `llvm-tools-preview` Rust component and `cargo-llvm-cov`, then run `make coverage`. This runs the following command.
+
+```sh
+cargo llvm-cov --locked --workspace --ignore-filename-regex '(^|/)test-support/'
+```
+
 For HTTP actions, selectors, or TLS parsing, run the proxy library tests.
 
 ```sh
