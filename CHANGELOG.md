@@ -7,10 +7,20 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+### Changed
+
+- Prefer native nftables for HTTP interception. Bridge and IPv4 rules fall back independently to ebtables and iptables when needed. [#91](https://github.com/chaos-mesh/chaos-tproxy/pull/91)
+- Specify delays in hours or smaller units. Use `24h` instead of `1d`. [#88](https://github.com/chaos-mesh/chaos-tproxy/pull/88)
+
 ### Fixed
 
-- Support HTTP interception on nftables and fall back to legacy bridge rules when needed. [#91](https://github.com/chaos-mesh/chaos-tproxy/pull/91)
-- Restore the original interface's ARP filtering setting when interception stops. [#91](https://github.com/chaos-mesh/chaos-tproxy/pull/91)
+- Preserve the interface's IPv4 broadcast address during interception and restore its ARP filtering setting on stop. [#90](https://github.com/chaos-mesh/chaos-tproxy/pull/90), [#91](https://github.com/chaos-mesh/chaos-tproxy/pull/91)
+- Support more than 15 proxy ports when using iptables. [#94](https://github.com/chaos-mesh/chaos-tproxy/pull/94)
+- Prevent incomplete configuration requests on standard input from blocking shutdown. [#94](https://github.com/chaos-mesh/chaos-tproxy/pull/94)
+- Keep accepting connections if address lookup fails for a client. [#94](https://github.com/chaos-mesh/chaos-tproxy/pull/94)
+- Reject empty TLS certificate and CA files during configuration validation. [#94](https://github.com/chaos-mesh/chaos-tproxy/pull/94)
 
 ## [0.6.0] - 2026-11-15
 
@@ -47,7 +57,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Allow HTTPChaos pause and recovery after the controller moves the original interface's IPv4 address. [#76](https://github.com/chaos-mesh/chaos-tproxy/pull/76)
 - Preserve Client and Server role filtering on rule reloads when a secondary IPv4 interface is present. [#76](https://github.com/chaos-mesh/chaos-tproxy/pull/76)
 
-[Unreleased]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.5.7...v0.6.0
 [0.5.7]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.5.5...v0.5.6
