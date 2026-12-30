@@ -5,6 +5,13 @@ Notable changes to chaos-tproxy are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Support HTTP interception on nftables and fall back to legacy bridge rules when needed. [#91](https://github.com/chaos-mesh/chaos-tproxy/pull/91)
+- Restore the original interface's ARP filtering setting when interception stops. [#91](https://github.com/chaos-mesh/chaos-tproxy/pull/91)
+
 ## [0.6.0] - 2026-11-15
 
 ### Changed
@@ -40,6 +47,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Allow HTTPChaos pause and recovery after the controller moves the original interface's IPv4 address. [#76](https://github.com/chaos-mesh/chaos-tproxy/pull/76)
 - Preserve Client and Server role filtering on rule reloads when a secondary IPv4 interface is present. [#76](https://github.com/chaos-mesh/chaos-tproxy/pull/76)
 
+[Unreleased]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.6.0...HEAD
 [0.6.0]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.5.7...v0.6.0
 [0.5.7]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/chaos-mesh/chaos-tproxy/compare/v0.5.5...v0.5.6

@@ -16,7 +16,7 @@ use rtnetlink::Handle;
 use uuid::Uuid;
 
 use crate::proxy::net::arp::gratuitous_arp;
-use crate::proxy::net::iptables::OuterNatChain;
+use crate::proxy::net::firewall::{install_inner, OuterNat};
 use crate::proxy::net::routes::{
     generated_address_route, get_routes_noblock, remove_generated_address_route, restore_routes,
     retain_displaced_routes, route_uses_device,
@@ -46,7 +46,8 @@ struct RestoreState {
     displaced_routes: Vec<RouteMessage>,
     restored_routes: Vec<RouteMessage>,
     generated_address_route: Option<RouteMessage>,
-    outer_nat_chain: Option<OuterNatChain>,
+    outer_nat: Option<OuterNat>,
+    arp_filter: Option<String>,
     gateway: Option<(String, String)>,
     dns_saved: bool,
     address_removed: bool,
@@ -96,7 +97,13 @@ impl NetEnv {
         })
     }
 
-    pub async fn setenv_bridge(&mut self, handle: &mut Handle) -> Result<()> {
+    pub(super) async fn setenv_bridge(
+        &mut self,
+        handle: &mut Handle,
+        proxy_ports: Option<&str>,
+        listen_port: u16,
+        safe: bool,
+    ) -> Result<()> {
         let Gateway {
             mac_addr: gateway_mac,
             ip_addr: gateway_ip,
@@ -123,7 +130,6 @@ impl NetEnv {
         let rp_filter_v3 = format!("net.ipv4.conf.{}.rp_filter=0", self.veth3);
         let arp_filter_br1 = format!("net.ipv4.conf.{}.arp_filter=1", self.bridge1);
         let arp_filter_v1 = format!("net.ipv4.conf.{}.arp_filter=1", self.veth1);
-        let arp_filter_dev = format!("net.ipv4.conf.{}.arp_filter=1", self.device);
         let addresses = handle
             .address()
             .get()
@@ -157,19 +163,46 @@ impl NetEnv {
             ip_link_set_up(&self.bridge1),
             vec!["sysctl", "-w", &arp_filter_br1],
             vec!["sysctl", "-w", &arp_filter_v1],
-            vec!["sysctl", "-w", &arp_filter_dev],
             ip_link_set_up(&self.veth1),
             ip_netns(&self.netns, ip_link_set_up(&self.veth2)),
             ip_netns(&self.netns, ip_link_set_up(&self.bridge2)),
             ip_netns(&self.netns, ip_link_set_up(&self.veth3)),
             ip_link_set_up(&self.veth4),
-            ip_link_set_master(&self.device, &self.bridge1),
             ip_link_set_master(&self.veth1, &self.bridge1),
             ip_netns(&self.netns, ip_link_set_master(&self.veth2, &self.bridge2)),
             ip_netns(&self.netns, ip_link_set_master(&self.veth3, &self.bridge2)),
             ip_netns(&self.netns, ip_link_set_up("lo")),
+            // Enabling forwarding resets IPv4 sysctls, so do it before configuring the firewall.
+            ip_netns(&self.netns, vec!["sysctl", "-w", "net.ipv4.ip_forward=1"]),
         ];
         execute_all(cmdvv)?;
+
+        // Install the real rules before moving the application's address or
+        // attaching its interface. The outer hook is inert until then.
+        install_inner(
+            &self.netns,
+            &self.bridge2,
+            proxy_ports,
+            listen_port,
+            safe.then_some(net),
+        )?;
+        let veth4_mac = get_interface(self.veth4.clone())?
+            .mac
+            .context("proxy veth has no MAC address")?;
+        OuterNat::install(
+            &mut self.restore.outer_nat,
+            &self.netns,
+            &self.device,
+            self.device_index,
+            veth4_mac,
+        )?;
+        let arp_filter = format!("/proc/sys/net/ipv4/conf/{}/arp_filter", self.device);
+        let previous = std::fs::read_to_string(&arp_filter)?;
+        if previous.trim() != "1" {
+            std::fs::write(&arp_filter, "1")?;
+            self.restore.arp_filter = Some(previous);
+        }
+        execute(ip_link_set_master(&self.device, &self.bridge1))?;
 
         self.restore.displaced_routes = get_routes_noblock(handle)
             .await?
@@ -213,7 +246,6 @@ impl NetEnv {
                     "kernel",
                 ],
             ),
-            ip_netns(&self.netns, vec!["sysctl", "-w", "net.ipv4.ip_forward=1"]),
             ip_netns(
                 &self.netns,
                 vec!["sysctl", "-w", "net.ipv4.ip_nonlocal_bind=1"],
@@ -249,17 +281,9 @@ impl NetEnv {
             ),
         ];
         execute_all(cmdvv)?;
-        let interfaces = pnet::datalink::interfaces();
-        let veth4_mac = interfaces
-            .iter()
-            .find(|p| p.name == self.veth4)
-            .context(format!("interface {} not found", self.veth4.clone()))?
-            .mac
-            .context(format!("mac {} not found", self.veth4.clone()))?
-            .to_string();
         execute_all(vec![ip_netns(
             &self.netns,
-            arp_set(&net.ip().to_string(), &veth4_mac, &self.bridge2),
+            arp_set(&net.ip().to_string(), &veth4_mac.to_string(), &self.bridge2),
         )])?;
 
         let veth4_index = get_interface(self.veth4.clone())?.index;
@@ -288,42 +312,18 @@ impl NetEnv {
         ip_address_add(&self.ip, self.restore.broadcast.as_deref(), device)
     }
 
-    pub fn install_outer_nat(&mut self, destination_mac: String) -> Result<()> {
-        if self.restore.outer_nat_chain.is_some() {
-            return Err(anyhow!("outer NAT chain is already installed"));
-        }
-        let name = format!("tproxy-{}", self.netns);
-        execute(OuterNatChain::create_command(&name))?;
-        let chain = self.restore.outer_nat_chain.insert(OuterNatChain {
-            chain: name,
-            device: self.device.clone(),
-            linked: false,
-        });
-        execute(chain.append_dnat(&destination_mac))?;
-        execute(chain.append_jump())?;
-        chain.linked = true;
-        Ok(())
-    }
-
-    fn clear_outer_nat(&mut self) -> Result<()> {
-        let Some(chain) = self.restore.outer_nat_chain.as_mut() else {
-            return Ok(());
-        };
-        if chain.linked {
-            execute(chain.delete_jump())?;
-            chain.linked = false;
-        }
-        execute(chain.flush())?;
-        execute(chain.delete_chain())?;
-        self.restore.outer_nat_chain = None;
-        Ok(())
-    }
-
     pub async fn clear_bridge(&mut self, handle: &mut Handle) -> Result<()> {
         let mut errors = Vec::new();
-        if let Err(error) = self.clear_outer_nat() {
-            errors.push(format!("remove outer NAT: {error:#}"));
+        if let Some(nat) = &mut self.restore.outer_nat {
+            match nat.clear() {
+                Ok(()) => self.restore.outer_nat = None,
+                Err(error) => errors.push(format!("remove outer NAT: {error:#}")),
+            }
         }
+        // Delete the veth pairs synchronously. Dropping the namespace first
+        // races the kernel removing their peers during route restoration.
+        cleanup_link(&mut self.restore.veth1_created, &self.veth1, &mut errors);
+        cleanup_link(&mut self.restore.veth4_created, &self.veth4, &mut errors);
         if self.restore.namespace_created {
             if std::path::Path::new("/var/run/netns")
                 .join(&self.netns)
@@ -338,9 +338,14 @@ impl NetEnv {
                 self.restore.namespace_created = false;
             }
         }
-        cleanup_link(&mut self.restore.veth1_created, &self.veth1, &mut errors);
-        cleanup_link(&mut self.restore.veth4_created, &self.veth4, &mut errors);
         cleanup_link(&mut self.restore.bridge_created, &self.bridge1, &mut errors);
+        if let Some(previous) = &self.restore.arp_filter {
+            let path = format!("/proc/sys/net/ipv4/conf/{}/arp_filter", self.device);
+            match std::fs::write(path, previous) {
+                Ok(()) => self.restore.arp_filter = None,
+                Err(error) => errors.push(format!("restore arp_filter: {error}")),
+            }
+        }
         if self.restore.address_removed {
             let already_restored = pnet::datalink::interfaces().iter().any(|interface| {
                 interface.index == self.device_index

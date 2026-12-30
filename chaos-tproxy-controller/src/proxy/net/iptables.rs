@@ -1,192 +1,65 @@
+use pnet::ipnetwork::Ipv4Network;
+
 use crate::proxy::net::bridge::ip_netns;
 
-pub fn set_iptables<'a>(
-    netns: &'a str,
-    proxy_ports: Option<&'a str>,
-    listen_port: &'a str,
-) -> Vec<Vec<&'a str>> {
-    let cmdv = match proxy_ports {
-        Some(proxy_ports) => ip_netns(
-            netns,
-            vec![
-                "iptables",
-                "-t",
-                "mangle",
-                "-A",
-                "PREROUTING",
-                "-p",
-                "tcp",
-                "-m",
-                "multiport",
-                "--dports",
-                proxy_ports,
-                "-j",
-                "TPROXY",
-                "--tproxy-mark",
-                "0x1/0x1",
-                "--on-port",
-                listen_port,
-            ],
-        ),
-        None => ip_netns(
-            netns,
-            vec![
-                "iptables",
-                "-t",
-                "mangle",
-                "-A",
-                "PREROUTING",
-                "-p",
-                "tcp",
-                "-j",
-                "TPROXY",
-                "--tproxy-mark",
-                "0x1/0x1",
-                "--on-port",
-                listen_port,
-            ],
-        ),
-    };
-
-    vec![
-        ip_netns(netns, vec!["iptables", "-t", "mangle", "-N", "DIVERT"]),
-        ip_netns(
-            netns,
-            vec![
-                "iptables",
-                "-t",
-                "mangle",
-                "-A",
-                "PREROUTING",
-                "-p",
-                "tcp",
-                "-m",
-                "socket",
-                "-j",
-                "DIVERT",
-            ],
-        ),
-        ip_netns(
-            netns,
-            vec![
-                "iptables",
-                "-t",
-                "mangle",
-                "-A",
-                "DIVERT",
-                "-j",
-                "MARK",
-                "--set-mark",
-                "1",
-            ],
-        ),
-        ip_netns(
-            netns,
-            vec!["iptables", "-t", "mangle", "-A", "DIVERT", "-j", "ACCEPT"],
-        ),
-        cmdv,
-        ip_netns(
-            netns,
-            vec![
-                "ebtables-legacy",
-                "-t",
-                "broute",
-                "-A",
-                "BROUTING",
-                "-p",
-                "IPv4",
-                "--ip-proto",
-                "6",
-                "--ip-dport",
-                "!",
-                "22",
-                "--ip-sport",
-                "!",
-                "22",
-                "-j",
-                "redirect",
-                "--redirect-target",
-                "DROP",
-            ],
-        ),
-    ]
+// Only used in our private netns. Commit the whole mangle table at once,
+// so a missing match or target cannot leave half of DIVERT installed.
+pub(super) fn restore_ipv4(
+    proxy_ports: Option<&[u16]>,
+    listen_port: u16,
+    safe_subnet: Option<Ipv4Network>,
+) -> String {
+    let bypass = safe_subnet
+        .map(|net| {
+            let subnet = format!("{}/{}", net.network(), net.prefix());
+            format!(
+                "-A PREROUTING -p tcp -s {subnet} --dport 1:1025 -j ACCEPT\n\
+                 -A PREROUTING -p tcp -d {subnet} --sport 1:1025 -j ACCEPT\n"
+            )
+        })
+        .unwrap_or_default();
+    let ports = proxy_ports
+        .map(|ports| {
+            let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>();
+            format!("-m multiport --dports {} ", ports.join(","))
+        })
+        .unwrap_or_default();
+    format!(
+        "*mangle\n\
+         :DIVERT - [0:0]\n\
+         {bypass}-A PREROUTING -p tcp -m socket -j DIVERT\n\
+         -A DIVERT -j MARK --set-mark 1\n\
+         -A DIVERT -j ACCEPT\n\
+         -A PREROUTING -p tcp {ports}-j TPROXY --tproxy-mark 0x1/0x1 --on-port {listen_port}\n\
+         COMMIT\n"
+    )
 }
 
-pub fn set_iptables_safe<'a>(netns: &'a str, ip: &'a str) -> Vec<Vec<&'a str>> {
-    vec![
-        ip_netns(
-            netns,
-            vec![
-                "iptables",
-                "-t",
-                "mangle",
-                "-I",
-                "PREROUTING",
-                "-p",
-                "tcp",
-                "--dport",
-                "81:1025",
-                "-s",
-                ip,
-                "-j",
-                "ACCEPT",
-            ],
-        ),
-        ip_netns(
-            netns,
-            vec![
-                "iptables",
-                "-t",
-                "mangle",
-                "-I",
-                "PREROUTING",
-                "-p",
-                "tcp",
-                "--sport",
-                "81:1025",
-                "-d",
-                ip,
-                "-j",
-                "ACCEPT",
-            ],
-        ),
-        ip_netns(
-            netns,
-            vec![
-                "iptables",
-                "-t",
-                "mangle",
-                "-I",
-                "PREROUTING",
-                "-p",
-                "tcp",
-                "--dport",
-                "1:81",
-                "-s",
-                ip,
-                "-j",
-                "ACCEPT",
-            ],
-        ),
-        ip_netns(
-            netns,
-            vec![
-                "iptables",
-                "-t",
-                "mangle",
-                "-I",
-                "PREROUTING",
-                "-p",
-                "tcp",
-                "--sport",
-                "1:81",
-                "-d",
-                ip,
-                "-j",
-                "ACCEPT",
-            ],
-        ),
-    ]
+pub(super) fn legacy_broute(netns: &str) -> Vec<&str> {
+    ip_netns(
+        netns,
+        vec![
+            "ebtables-legacy",
+            "-t",
+            "broute",
+            "-A",
+            "BROUTING",
+            "-p",
+            "IPv4",
+            "--ip-proto",
+            "6",
+            "--ip-dport",
+            "!",
+            "22",
+            "--ip-sport",
+            "!",
+            "22",
+            "-j",
+            "redirect",
+            "--redirect-target",
+            "DROP",
+        ],
+    )
 }
 
 #[derive(Debug)]
@@ -198,12 +71,12 @@ pub(super) struct OuterNatChain {
 
 impl OuterNatChain {
     pub fn create_command(chain: &str) -> Vec<&str> {
-        vec!["ebtables", "-t", "nat", "-N", chain]
+        vec!["ebtables-legacy", "-t", "nat", "-N", chain]
     }
 
     pub fn append_dnat<'a>(&'a self, destination_mac: &'a str) -> Vec<&'a str> {
         vec![
-            "ebtables",
+            "ebtables-legacy",
             "-t",
             "nat",
             "-A",
@@ -226,16 +99,16 @@ impl OuterNatChain {
     }
 
     pub fn flush(&self) -> Vec<&str> {
-        vec!["ebtables", "-t", "nat", "-F", &self.chain]
+        vec!["ebtables-legacy", "-t", "nat", "-F", &self.chain]
     }
 
     pub fn delete_chain(&self) -> Vec<&str> {
-        vec!["ebtables", "-t", "nat", "-X", &self.chain]
+        vec!["ebtables-legacy", "-t", "nat", "-X", &self.chain]
     }
 
     fn jump_command<'a>(&'a self, operation: &'a str) -> Vec<&'a str> {
         vec![
-            "ebtables",
+            "ebtables-legacy",
             "-t",
             "nat",
             operation,
@@ -253,58 +126,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normal_and_safe_modes_install_one_jump_to_the_owned_chain() {
+    fn iptables_restore_preserves_bypass_and_port_selection() {
+        let net = "192.0.2.4/24".parse().unwrap();
+        let rules = restore_ipv4(Some(&[80, 8080]), 12345, Some(net));
+        assert!(rules.contains(
+            "-s 192.0.2.0/24 --dport 1:1025 -j ACCEPT\n\
+             -A PREROUTING -p tcp -d 192.0.2.0/24 --sport 1:1025 -j ACCEPT\n\
+             -A PREROUTING -p tcp -m socket -j DIVERT"
+        ));
+        assert!(rules.contains("--dports 80,8080 -j TPROXY"));
+        assert!(rules.ends_with("COMMIT\n"));
+        assert!(!restore_ipv4(None, 12345, None).contains("multiport"));
+    }
+
+    #[test]
+    fn legacy_outer_nat_uses_a_dedicated_chain() {
         let chain = OuterNatChain {
             chain: "tproxy-owned-ns".into(),
             device: "eth0".into(),
             linked: false,
         };
-        for safe in [false, true] {
-            let mut commands = set_iptables("owned-ns", Some("8080"), "12345");
-            if safe {
-                commands.extend(set_iptables_safe("owned-ns", "192.0.2.4/24"));
-            }
-            commands.extend([
-                OuterNatChain::create_command(&chain.chain),
-                chain.append_dnat("02:00:00:00:00:04"),
-                chain.append_jump(),
-            ]);
-            let outer: Vec<_> = commands
-                .iter()
-                .filter(|cmd| cmd[0] == "ebtables")
-                .cloned()
-                .collect();
-            assert_eq!(
-                outer,
-                vec![
-                    vec!["ebtables", "-t", "nat", "-N", "tproxy-owned-ns"],
-                    vec![
-                        "ebtables",
-                        "-t",
-                        "nat",
-                        "-A",
-                        "tproxy-owned-ns",
-                        "-j",
-                        "dnat",
-                        "--to-dst",
-                        "02:00:00:00:00:04",
-                        "--dnat-target",
-                        "ACCEPT"
-                    ],
-                    vec![
-                        "ebtables",
-                        "-t",
-                        "nat",
-                        "-A",
-                        "PREROUTING",
-                        "-i",
-                        "eth0",
-                        "-j",
-                        "tproxy-owned-ns"
-                    ]
-                ]
-            );
-        }
+        assert_eq!(
+            OuterNatChain::create_command(&chain.chain),
+            ["ebtables-legacy", "-t", "nat", "-N", &chain.chain]
+        );
+        assert_eq!(
+            chain.append_dnat("02:00:00:00:00:04"),
+            [
+                "ebtables-legacy",
+                "-t",
+                "nat",
+                "-A",
+                &chain.chain,
+                "-j",
+                "dnat",
+                "--to-dst",
+                "02:00:00:00:00:04",
+                "--dnat-target",
+                "ACCEPT"
+            ]
+        );
+        assert_eq!(
+            chain.append_jump(),
+            [
+                "ebtables-legacy",
+                "-t",
+                "nat",
+                "-A",
+                "PREROUTING",
+                "-i",
+                "eth0",
+                "-j",
+                &chain.chain
+            ]
+        );
     }
 
     #[test]
@@ -317,7 +192,7 @@ mod tests {
         assert_eq!(
             chain.delete_jump(),
             vec![
-                "ebtables",
+                "ebtables-legacy",
                 "-t",
                 "nat",
                 "-D",
@@ -330,11 +205,11 @@ mod tests {
         );
         assert_eq!(
             chain.flush(),
-            vec!["ebtables", "-t", "nat", "-F", "tproxy-owned-ns"]
+            vec!["ebtables-legacy", "-t", "nat", "-F", "tproxy-owned-ns"]
         );
         assert_eq!(
             chain.delete_chain(),
-            vec!["ebtables", "-t", "nat", "-X", "tproxy-owned-ns"]
+            vec!["ebtables-legacy", "-t", "nat", "-X", "tproxy-owned-ns"]
         );
     }
 }

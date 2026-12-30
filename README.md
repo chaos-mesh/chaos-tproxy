@@ -6,17 +6,18 @@ chaos-tproxy is a transparent HTTP fault injection proxy for Linux. It uses TPRO
 
 Docker-built binaries require glibc 2.34 or newer.
 
-Run chaos-tproxy as root in a disposable Linux VM or container with an IPv4 default interface. The controller modifies interface addresses, bridges, routes, firewall rules, and resolver files. Cleanup removes its own ebtables NAT jump and chain and restores routes displaced by setup. Routes added or changed during interception take precedence over saved routes. Existing backup routes do not prevent restoration. Do not run it in the host network namespace.
+Run chaos-tproxy as root in a disposable Linux VM or container with an IPv4 default interface. The controller modifies interface addresses, bridges, routes, firewall rules, and resolver files. Cleanup removes the controller's nftables bridge table or legacy NAT jump and chain. It also restores routes displaced by setup. Routes added or changed during interception take precedence over saved routes. Existing backup routes do not prevent restoration. Do not run it in the host network namespace.
 
-The following commands must be available on `PATH`.
+The kernel must support bridges, network namespaces, policy routing, socket matching, and TPROXY. On Debian, install `iproute2`, `procps`, and `net-tools` for the basic networking commands. For native rules, install `nftables`. For fallback support, install `ebtables` and `iptables`. Check which commands are on `PATH`.
 
 ```sh
-command -v ip sysctl arp iptables ebtables ebtables-legacy
+command -v ip sysctl arp
+command -v nft ebtables-legacy iptables-nft-restore iptables-legacy-restore
 ```
 
-Install `iproute2` for `ip` and `net-tools` for `arp`. The controller uses both `ebtables` and `ebtables-legacy`. The BROUTING rule requires the legacy implementation.
+The controller tries to install each set of rules with `nft` first. If the tool or a required kernel feature is unavailable, it tries `ebtables-legacy` for bridge rules and `iptables-nft-restore` followed by `iptables-legacy-restore` for IPv4 rules. It makes these choices independently, so a kernel without nftables bridge support can still use native nft for IPv4. Permission errors stop setup.
 
-The kernel must support bridges, network namespaces, policy routing, and TPROXY. Relevant modules include `ebtables`, `ebtable_broute`, `iptable_mangle`, `xt_TPROXY`, and `xt_socket`. These features can also be built into the kernel.
+With native nft bridge rules, the controller disables `net.bridge.bridge-nf-call-iptables` (when present) and ICMP redirects on the proxy bridge. These changes affect only the private proxy network namespace. The host retains its settings.
 
 Use a DNS resolver reachable after network setup. Loopback-only resolvers can become unreachable when the controller changes networking.
 
@@ -184,7 +185,7 @@ The Rust workspace contains the controller, proxy library, and integration tests
 
 CI uses Rust 1.99.1 to build, test, lint, and format. Run `cargo fmt --all -- --check` to check formatting.
 
-To use the development container, open the repository in VS Code with the Dev Containers extension and select **Dev Containers: Rebuild and Reopen in Container**. It provides Debian Trixie, Rust 1.99.1 with rustfmt and Clippy, Go 1.27.3, libpcap headers, and the networking tools listed above. Cargo downloads and Go module and build caches use shared Docker volumes across container rebuilds.
+To use the development container, open the repository in VS Code with the Dev Containers extension and select **Dev Containers: Rebuild and Reopen in Container**. It provides Debian Trixie, Rust 1.99.1 with rustfmt and Clippy, Go 1.27.3, libpcap headers, and networking tools including `nft`. Cargo downloads and Go module and build caches use shared Docker volumes across container rebuilds.
 
 The development container runs as root in privileged mode. Network interception still requires the Docker host's Linux kernel to provide the required networking modules. Run interception only inside the disposable container, using its own network namespace.
 
