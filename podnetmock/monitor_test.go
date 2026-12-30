@@ -1,11 +1,11 @@
 package podnetmock
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"os"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +29,6 @@ func TestLoopSendKey(t *testing.T) {
 	laddr := source.LocalAddr().(*net.UDPAddr)
 	source.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- LoopSendKey(ctx, laddr, receiver.LocalAddr().(*net.UDPAddr), "test-key") }()
 	t.Cleanup(func() {
@@ -73,7 +72,7 @@ func packetSockets(t *testing.T) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(strings.Split(strings.TrimSpace(string(data)), "\n")) - 1
+	return bytes.Count(bytes.TrimSpace(data), []byte{'\n'})
 }
 
 func newMonitor(timeout time.Duration) *Monitor {

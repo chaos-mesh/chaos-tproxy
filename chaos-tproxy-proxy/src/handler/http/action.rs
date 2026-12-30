@@ -276,12 +276,7 @@ mod tests {
 
     #[test]
     fn test_append_queries() {
-        let mut uri = http::Uri::builder()
-            .scheme("https")
-            .authority("hyper.rs")
-            .path_and_query("/hhh?")
-            .build()
-            .unwrap();
+        let mut uri: Uri = "https://hyper.rs/hhh?".parse().unwrap();
 
         append_queries(&mut uri, Some("a=b")).unwrap();
         assert_eq!(&uri.to_string(), "https://hyper.rs/hhh?&a=b");
@@ -292,22 +287,12 @@ mod tests {
 
     #[test]
     fn test_replace_path() {
-        let mut uri = http::Uri::builder()
-            .scheme("https")
-            .authority("hyper.rs")
-            .path_and_query("/hhh/")
-            .build()
-            .unwrap();
+        let mut uri: Uri = "https://hyper.rs/hhh/".parse().unwrap();
 
         replace_path(&mut uri, Some("hhh")).unwrap();
         assert_eq!(&uri.to_string(), "https://hyper.rshhh");
 
-        let mut uri = http::Uri::builder()
-            .scheme("https")
-            .authority("hyper.rs")
-            .path_and_query("/ccc?a=b")
-            .build()
-            .unwrap();
+        let mut uri: Uri = "https://hyper.rs/ccc?a=b".parse().unwrap();
 
         replace_path(&mut uri, Some("/hhh")).unwrap();
         assert_eq!(&uri.to_string(), "https://hyper.rs/hhh?a=b");
@@ -380,7 +365,7 @@ mod tests {
         assert_eq!(uri.scheme_str(), Some("https"));
         assert_eq!(uri.authority().unwrap().as_str(), "example.com:8443");
         assert_eq!(uri.path(), "/items");
-        let pairs: Vec<(String, String)> =
+        let mut pairs: Vec<(String, String)> =
             serde_urlencoded::from_str(uri.query().unwrap()).unwrap();
         assert_eq!(
             &pairs[..6],
@@ -393,11 +378,10 @@ mod tests {
                 ("encoded".into(), "a=b".into()),
             ]
         );
-        let mut replaced = pairs[6..].to_vec();
-        replaced.sort();
+        pairs[6..].sort();
         assert_eq!(
-            replaced,
-            [
+            &pairs[6..],
+            &[
                 ("new key".into(), "a+b &=/".into()),
                 ("page".into(), "2".into())
             ]

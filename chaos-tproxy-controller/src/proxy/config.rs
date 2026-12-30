@@ -102,61 +102,32 @@ mod tests {
 
     #[test]
     fn test_try_into() {
-        let config: Config = RawConfig {
-            proxy_ports: None,
-            safe_mode: None,
-            rules: None,
-            tls: None,
-            role: None,
-
-            interface: None,
-            listen_port: None,
-            proxy_mark: None,
-            ignore_mark: None,
-            route_table: None,
-        }
-        .try_into()
-        .unwrap();
+        let raw: RawConfig = serde_json::from_str("{}").unwrap();
+        let config: Config = raw.try_into().unwrap();
         assert_eq!(
-            config,
-            Config {
-                proxy_config: ProxyRawConfig {
-                    proxy_ports: None,
-                    listen_port: get_free_port(None).unwrap(),
-                    safe_mode: false,
-                    rules: vec![],
-                    role: None,
-                    tls: None
-                }
+            config.proxy_config,
+            ProxyRawConfig {
+                proxy_ports: None,
+                listen_port: 1025,
+                safe_mode: false,
+                rules: vec![],
+                role: None,
+                tls: None,
             }
         );
 
-        let config: Config = RawConfig {
-            proxy_ports: Some(vec![1025u16, 1026u16]),
-            safe_mode: Some(true),
-            rules: None,
-            tls: None,
-            role: None,
-
-            interface: None,
-            listen_port: None,
-            proxy_mark: None,
-            ignore_mark: None,
-            route_table: None,
-        }
-        .try_into()
-        .unwrap();
+        let raw: RawConfig =
+            serde_json::from_str(r#"{"proxy_ports":[1025,1026],"safe_mode":true}"#).unwrap();
+        let config: Config = raw.try_into().unwrap();
         assert_eq!(
-            config,
-            Config {
-                proxy_config: ProxyRawConfig {
-                    proxy_ports: Some("1025,1026".parse().unwrap()),
-                    listen_port: 1027u16,
-                    safe_mode: true,
-                    rules: vec![],
-                    role: None,
-                    tls: None
-                }
+            config.proxy_config,
+            ProxyRawConfig {
+                proxy_ports: Some("1025,1026".into()),
+                listen_port: 1027,
+                safe_mode: true,
+                rules: vec![],
+                role: None,
+                tls: None,
             }
         );
     }

@@ -191,7 +191,7 @@ mod tests {
         };
         assert_eq!(
             chain.delete_jump(),
-            vec![
+            [
                 "ebtables-legacy",
                 "-t",
                 "nat",
@@ -205,11 +205,11 @@ mod tests {
         );
         assert_eq!(
             chain.flush(),
-            vec!["ebtables-legacy", "-t", "nat", "-F", "tproxy-owned-ns"]
+            ["ebtables-legacy", "-t", "nat", "-F", "tproxy-owned-ns"]
         );
         assert_eq!(
             chain.delete_chain(),
-            vec!["ebtables-legacy", "-t", "nat", "-X", "tproxy-owned-ns"]
+            ["ebtables-legacy", "-t", "nat", "-X", "tproxy-owned-ns"]
         );
     }
 }

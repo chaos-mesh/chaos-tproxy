@@ -38,6 +38,17 @@ def proxy_config(marker, safe_mode=False):
     }
 
 
+def invalid_method_config(port=18080):
+    return {
+        "proxy_ports": [port],
+        "rules": [{
+            "target": "Request",
+            "selector": {"method": "BAD METHOD"},
+            "actions": {},
+        }],
+    }
+
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         if sys.platform != "linux" or os.geteuid() != 0:
@@ -46,11 +57,10 @@ class LifecycleTests(unittest.TestCase):
             self.skipTest("set CHAOS_TPROXY_TEST_ISOLATED=1 only in a disposable container")
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.logs = tempfile.TemporaryFile()
-        self.addCleanup(self.logs.close)
         self.process = None
         self.baseline_addresses = self.addresses()
         self.baseline_default = run("ip", "-4", "route", "show", "default")
+        self.baseline_default_route = json.loads(run("ip", "-j", "-4", "route", "show", "default"))[0]
         self.baseline_dns = Path("/etc/resolv.conf").read_bytes()
         self.arp_filter = Path("/proc/sys/net/ipv4/conf") / self.default_address()[0] / "arp_filter"
         self.baseline_arp_filter = self.arp_filter.read_text()
@@ -58,9 +68,11 @@ class LifecycleTests(unittest.TestCase):
         self.baseline_namespaces = run("ip", "netns", "list")
         if LEGACY:
             self.reject_nft()
-            restore = Path(self.directory.name) / "iptables-nft-restore"
-            restore.write_text('#!/bin/sh\ncat >/dev/null\necho "Operation not supported" >&2\nexit 1\n')
-            restore.chmod(0o755)
+            self.write_executable("iptables-nft-restore", """#!/bin/sh
+cat >/dev/null
+echo "Operation not supported" >&2
+exit 1
+""")
             for chain in ("OUTPUT", "PREROUTING"):
                 rule = (chain, "-p", "IPv4", "--ip-proto", "17", "--ip-dport", "65000", "-j", "ACCEPT")
                 run("ebtables-legacy", "-t", "nat", "-A", *rule)
@@ -70,14 +82,18 @@ class LifecycleTests(unittest.TestCase):
                 "add chain bridge cm_tproxy_foreign unrelated; "
                 "add rule bridge cm_tproxy_foreign unrelated accept")
             self.addCleanup(run, "nft", "delete", "table", "bridge", "cm_tproxy_foreign")
-        self.addCleanup(self.cleanup)
         self.baseline_nat = self.outer_nat()
         self.assert_connectivity()
 
+    def write_executable(self, name, content):
+        path = Path(self.directory.name) / name
+        path.write_text(content)
+        path.chmod(0o755)
+        return path
+
     def reject_nft(self, match="", error="Operation not supported"):
         # Reject matching rule batches only for the controller.
-        wrapper = Path(self.directory.name) / "nft"
-        wrapper.write_text(f"""#!/bin/sh
+        self.write_executable("nft", f"""#!/bin/sh
 if [ "$1" != -f ]; then exec /usr/sbin/nft "$@"; fi
 rules=$(cat)
 case "$rules" in
@@ -85,7 +101,6 @@ case "$rules" in
 esac
 printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
 """)
-        wrapper.chmod(0o755)
 
     def outer_nat(self):
         if LEGACY:
@@ -108,7 +123,7 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         )
 
     def default_address(self):
-        device = json.loads(run("ip", "-j", "-4", "route", "show", "default"))[0]["dev"]
+        device = self.baseline_default_route["dev"]
         return next(item for item in self.baseline_addresses if item[0] == device)
 
     def start(self, file_config=None):
@@ -122,9 +137,9 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         env = dict(os.environ, PATH=self.directory.name + ":" + os.environ["PATH"])
         self.response_buffer = b""
         self.process = subprocess.Popen(args, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=self.logs,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         start_new_session=True, env=env)
-        return self.process
+        self.addCleanup(self.cleanup)
 
     def request(self, config, connection_close=False, padding=0):
         body = b" " * padding + json.dumps(config, separators=(",", ":")).encode()
@@ -160,12 +175,11 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         return int(header.split()[1]), body[:length].decode(errors="replace")
 
     def gateway_ping_observer(self):
-        route = json.loads(run("ip", "-j", "-4", "route", "show", "default"))[0]
         watch = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
         self.addCleanup(watch.close)
-        watch.bind((route["dev"], 0))
+        watch.bind((self.baseline_default_route["dev"], 0))
         watch.setblocking(False)
-        return watch, socket.inet_aton(route["gateway"])
+        return watch, socket.inet_aton(self.baseline_default_route["gateway"])
 
     def gateway_pings(self, observer, duration=2.25):
         watch, gateway = observer
@@ -223,8 +237,7 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-ping-before-failure"))[0], 200)
         self.assert_one_gateway_ping(observer)
-        self.assertEqual(self.put({"proxy_ports": [18080], "rules": [
-            {"target": "Request", "selector": {"method": "BAD METHOD"}, "actions": {}}]})[0], 500)
+        self.assertEqual(self.put(invalid_method_config())[0], 500)
         self.assertIsNone(self.process.poll())
         self.assertEqual(self.gateway_pings(observer), [])
         self.assert_restored()
@@ -260,21 +273,19 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         self.assert_connectivity()
 
     def cleanup(self):
-        if self.process is not None:
-            if self.process.poll() is None:
-                os.killpg(self.process.pid, signal.SIGTERM)
-                try:
-                    self.process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                    self.process.wait(timeout=2)
-            for stream in (self.process.stdin, self.process.stdout):
-                stream.close()
+        if self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=2)
+        for stream in (self.process.stdin, self.process.stdout):
+            stream.close()
 
     def test_invalid_method_rolls_back_and_accepts_next_config(self):
         self.start()
-        status, _ = self.put({"proxy_ports": [8080], "rules": [
-            {"target": "Request", "selector": {"method": "BAD METHOD"}, "actions": {}}]})
+        status, _ = self.put(invalid_method_config(8080))
         self.assertNotEqual(status, 200, "invalid child configuration was acknowledged")
         self.assert_restored()
         self.assertEqual(self.put({"proxy_ports": [8080]})[0], 200)
@@ -290,8 +301,8 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         self.assert_restored()
 
     def test_zero_gateway_mac_rejects_without_network_changes(self):
-        route = json.loads(run("ip", "-j", "-4", "route", "show", "default"))[0]
-        gateway, device = route["gateway"], route["dev"]
+        gateway = self.baseline_default_route["gateway"]
+        device = self.baseline_default_route["dev"]
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.sendto(b"gateway-neighbor", (gateway, 9))
         deadline = time.monotonic() + 5
@@ -334,20 +345,24 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         self.assert_restored()
 
     def test_child_exec_failure_rolls_back(self):
-        wrapper = Path(self.directory.name) / "ip"
-        wrapper.write_text("#!/usr/bin/env bash\nif [ \"$1\" = netns ] && [ \"$2\" = exec ] && [ \"$4\" = "
-                           + shlex.quote(BINARY) + " ]; then exit 42; fi\nexec /sbin/ip \"$@\"\n")
-        wrapper.chmod(0o755)
+        self.write_executable("ip", f"""#!/usr/bin/env bash
+if [ "$1" = netns ] && [ "$2" = exec ] && [ "$4" = {shlex.quote(BINARY)} ]; then
+    exit 42
+fi
+exec /sbin/ip "$@"
+""")
         self.start()
         self.assertNotEqual(self.put({"proxy_ports": [8080]})[0], 200,
                             "failed child command was acknowledged")
         self.assert_restored()
 
     def test_network_setup_failure_rolls_back(self):
-        wrapper = Path(self.directory.name) / "ip"
-        wrapper.write_text("#!/usr/bin/env bash\nif [ \"$1\" = route ] && [ \"$2\" = add ] && [ \"$3\" = default ]; "
-                           "then exit 42; fi\nexec /sbin/ip \"$@\"\n")
-        wrapper.chmod(0o755)
+        self.write_executable("ip", """#!/usr/bin/env bash
+if [ "$1" = route ] && [ "$2" = add ] && [ "$3" = default ]; then
+    exit 42
+fi
+exec /sbin/ip "$@"
+""")
         self.start()
         status, body = self.put({"proxy_ports": [8080]})
         self.assertEqual(status, 500)
@@ -356,16 +371,24 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
 
     def test_listener_bind_failure_rolls_back(self):
         blocker = Path(self.directory.name) / "block_listener.py"
-        blocker.write_text("import socket,subprocess,sys\n"
-                           "listener=socket.socket()\n"
-                           "listener.bind(('0.0.0.0',1025))\n"
-                           "listener.listen()\n"
-                           "sys.exit(subprocess.call(sys.argv[1:]))\n")
-        wrapper = Path(self.directory.name) / "ip"
-        wrapper.write_text("#!/usr/bin/env bash\nif [ \"$1\" = netns ] && [ \"$2\" = exec ] && [ \"$4\" = "
-                           + shlex.quote(BINARY) + " ]; then namespace=\"$3\"; shift 3; exec /sbin/ip netns exec \"$namespace\" python3 "
-                           + shlex.quote(str(blocker)) + " \"$@\"; fi\nexec /sbin/ip \"$@\"\n")
-        wrapper.chmod(0o755)
+        blocker.write_text("""\
+import socket
+import subprocess
+import sys
+
+listener = socket.socket()
+listener.bind(("0.0.0.0", 1025))
+listener.listen()
+sys.exit(subprocess.call(sys.argv[1:]))
+""")
+        self.write_executable("ip", f"""#!/usr/bin/env bash
+if [ "$1" = netns ] && [ "$2" = exec ] && [ "$4" = {shlex.quote(BINARY)} ]; then
+    namespace="$3"
+    shift 3
+    exec /sbin/ip netns exec "$namespace" python3 {shlex.quote(str(blocker))} "$@"
+fi
+exec /sbin/ip "$@"
+""")
         self.start()
         status, body = self.put({"proxy_ports": [8080]})
         self.assertNotEqual(status, 200, "listener failure was acknowledged")
@@ -373,18 +396,19 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         self.assert_restored()
 
     def test_readiness_timeout_rolls_back(self):
-        wrapper = Path(self.directory.name) / "ip"
-        wrapper.write_text("#!/usr/bin/env bash\nif [ \"$1\" = netns ] && [ \"$2\" = exec ] && [ \"$4\" = "
-                           + shlex.quote(BINARY) + " ]; then exec sleep 60; fi\nexec /sbin/ip \"$@\"\n")
-        wrapper.chmod(0o755)
+        self.write_executable("ip", f"""#!/usr/bin/env bash
+if [ "$1" = netns ] && [ "$2" = exec ] && [ "$4" = {shlex.quote(BINARY)} ]; then
+    exec sleep 60
+fi
+exec /sbin/ip "$@"
+""")
         self.start()
         status, _ = self.put({"proxy_ports": [8080]})
         self.assertNotEqual(status, 200, "child without startup acknowledgment was accepted")
         self.assert_restored()
 
     def test_file_start_failure_restores_network(self):
-        self.start(file_config={"proxy_ports": [8080], "rules": [
-            {"target": "Request", "selector": {"method": "BAD METHOD"}, "actions": {}}]})
+        self.start(file_config=invalid_method_config(8080))
         self.assertNotEqual(self.process.wait(timeout=20), 0)
         self.assert_restored()
 
@@ -431,7 +455,7 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
 
     def start_http_fixture(self, address, port, prefix=()):
         server = subprocess.Popen([*prefix, sys.executable, "/tests/lifecycle_backend.py", str(port)],
-                                  stdout=self.logs, stderr=self.logs)
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(server.wait, timeout=5)
         self.addCleanup(server.kill)
         deadline = time.monotonic() + 5
@@ -448,7 +472,6 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
         peer, _, local_ip, remote_ip = self.add_http_peer()
         for port in (18080, 22):
             self.start_http_fixture(remote_ip, port, peer)
-        self.addCleanup(self.cleanup)
         self.start()
         config = proxy_config("marked")
         config["proxy_ports"] = [18080, 22]
@@ -471,7 +494,6 @@ printf '%s\\n' "$rules" | /usr/sbin/nft "$@"
     def test_first_inbound_request_after_stop(self):
         client, peer_interface, target_ip, _ = self.add_http_peer()
         self.start_http_fixture("127.0.0.1", 18080)
-        self.addCleanup(self.cleanup)
 
         def inbound_request():
             return run(*client, sys.executable, "-c", """
@@ -527,8 +549,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assertNotEqual(namespaces[0].split()[0], old_namespace)
         self.assertTrue(old_links.isdisjoint(self.links()))
         self.assert_connectivity("proxy-b")
-        status, _ = self.put({"proxy_ports": [18080], "rules": [
-            {"target": "Request", "selector": {"method": "BAD METHOD"}, "actions": {}}]})
+        status, _ = self.put(invalid_method_config())
         self.assertEqual(status, 500)
         self.assert_restored()
         self.assertEqual(self.put(proxy_config("proxy-retry"))[0], 200)
@@ -594,7 +615,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assert_restored()
 
     def test_stop_preserves_new_default_route(self):
-        original = json.loads(run("ip", "-j", "-4", "route", "show", "default"))[0]
+        original = self.baseline_default_route
         self.start()
         self.assertEqual(self.put({"proxy_ports": [8080]})[0], 200)
         run("ip", "route", "add", "default", "via", original["gateway"],
@@ -642,7 +663,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assert_multipath_restored("10.0.0.0/24")
 
     def assert_multipath_restored(self, destination):
-        original_default = json.loads(run("ip", "-j", "-4", "route", "show", "default"))[0]
+        original_default = self.baseline_default_route
         run("ip", "route", "add", destination,
             "nexthop", "via", original_default["gateway"], "dev", original_default["dev"], "weight", "1",
             "nexthop", "via", original_default["gateway"], "dev", original_default["dev"], "weight", "2")
@@ -656,9 +677,10 @@ with opener.open(sys.argv[1], timeout=1) as response:
     @unittest.skipIf(LEGACY, "requires nft")
     def test_nft_permission_error_does_not_fall_back(self):
         self.reject_nft("table bridge", "Operation not permitted")
-        legacy = Path(self.directory.name) / "ebtables-legacy"
-        legacy.write_text('#!/bin/sh\ntouch "$0.called"\nexit 42\n')
-        legacy.chmod(0o755)
+        legacy = self.write_executable("ebtables-legacy", """#!/bin/sh
+touch "$0.called"
+exit 42
+""")
         self.start()
         status, body = self.put(proxy_config("proxy-permission"))
         self.assertEqual(status, 500)
@@ -701,10 +723,13 @@ with opener.open(sys.argv[1], timeout=1) as response:
 
     @unittest.skipIf(LEGACY, "requires nft")
     def test_nft_cleanup_can_retry(self):
-        wrapper = Path(self.directory.name) / "nft"
-        wrapper.write_text('#!/bin/sh\nif [ "$1" = delete ]; then\n'
-                           '    rm "$0"\n    exit 42\nfi\nexec /usr/sbin/nft "$@"\n')
-        wrapper.chmod(0o755)
+        self.write_executable("nft", """#!/bin/sh
+if [ "$1" = delete ]; then
+    rm "$0"
+    exit 42
+fi
+exec /usr/sbin/nft "$@"
+""")
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-nft-retry"))[0], 200)
         self.assert_connectivity("proxy-nft-retry")
@@ -717,7 +742,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-owned-nat", safe_mode=safe_mode))[0], 200)
         self.assert_connectivity("proxy-owned-nat")
-        original_device = self.baseline_default.split(" dev ")[1].split()[0]
+        original_device = self.baseline_default_route["dev"]
         commands = run("ebtables-legacy", "-t", "nat", "-L", "--Lx").splitlines()
         owned = next(shlex.split(line) for line in commands if "-j dnat" in line)
         suffix = owned[owned.index("-j"):]
@@ -736,35 +761,44 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assert_restored()
 
     def start_with_nat_failure(self, operation, chain, once=False):
-        wrapper = Path(self.directory.name) / "ebtables-legacy"
         marker = Path(self.directory.name) / "nat-failure"
-        wrapper.write_text("#!/usr/bin/env python3\nimport os,sys\nfrom pathlib import Path\n"
-                           "args=sys.argv[1:]\n"
-                           "operation=" + repr(operation) + "\nchain=" + repr(chain) + "\n"
-                           "marker=Path(" + repr(str(marker)) + ")\n"
-                           "if 'nat' in args and operation in args:\n"
-                           "    target=args[args.index(operation)+1]\n"
-                           "    match=(target == 'PREROUTING') if chain == 'jump' else target not in ('PREROUTING','OUTPUT','POSTROUTING')\n"
-                           "    if match and (" + repr(not once) + " or not marker.exists()):\n"
-                           "        marker.touch()\n        sys.exit(42)\n"
-                           "os.execv('/usr/sbin/ebtables-legacy',['ebtables-legacy']+args)\n")
-        wrapper.chmod(0o755)
+        self.write_executable("ebtables-legacy", f"""#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+operation = {operation!r}
+chain = {chain!r}
+once = {once!r}
+marker = Path({str(marker)!r})
+if "nat" in args and operation in args:
+    target = args[args.index(operation) + 1]
+    if chain == "jump":
+        match = target == "PREROUTING"
+    else:
+        match = target not in ("PREROUTING", "OUTPUT", "POSTROUTING")
+    if match and (not once or not marker.exists()):
+        marker.touch()
+        sys.exit(42)
+os.execv("/usr/sbin/ebtables-legacy", ["ebtables-legacy", *args])
+""")
         self.start()
 
     @legacy_only
-    def test_review_nat_chain_rule_failure_rolls_back(self):
+    def test_nat_chain_rule_failure_rolls_back(self):
         self.start_with_nat_failure("-A", "chain")
         self.assertEqual(self.put(proxy_config("proxy-nat-failure"))[0], 500)
         self.assert_restored()
 
     @legacy_only
-    def test_review_nat_jump_failure_rolls_back(self):
+    def test_nat_jump_failure_rolls_back(self):
         self.start_with_nat_failure("-A", "jump")
         self.assertEqual(self.put(proxy_config("proxy-nat-failure"))[0], 500)
         self.assert_restored()
 
     @legacy_only
-    def test_review_nat_jump_cleanup_can_retry(self):
+    def test_nat_jump_cleanup_can_retry(self):
         observer = self.gateway_ping_observer()
         self.start_with_nat_failure("-D", "jump", once=True)
         self.assertEqual(self.put(proxy_config("proxy-nat-retry"))[0], 200)
@@ -777,7 +811,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assert_restored()
 
     @legacy_only
-    def test_review_nat_chain_cleanup_can_retry(self):
+    def test_nat_chain_cleanup_can_retry(self):
         self.start_with_nat_failure("-X", "chain", once=True)
         self.assertEqual(self.put(proxy_config("proxy-nat-retry"))[0], 200)
         self.assert_connectivity("proxy-nat-retry")
@@ -787,11 +821,11 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assert_restored()
 
     @legacy_only
-    def test_review_duplicate_nat_normal_stop(self):
+    def test_duplicate_nat_normal_stop(self):
         self.assert_duplicate_nat_preserved(False)
 
     @legacy_only
-    def test_review_duplicate_nat_safe_stop(self):
+    def test_duplicate_nat_safe_stop(self):
         self.assert_duplicate_nat_preserved(True)
 
     def add_backup_default(self):
@@ -804,7 +838,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.baseline_default = run("ip", "-4", "route", "show", "default")
         return run("ip", "-4", "route", "show")
 
-    def test_review_preserves_preexisting_backup_default(self):
+    def test_preserves_preexisting_backup_default(self):
         routes = self.add_backup_default()
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-backup-route"))[0], 200)
@@ -813,16 +847,15 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assertEqual(run("ip", "-4", "route", "show"), routes)
         self.assert_restored()
 
-    def test_review_failed_start_preserves_backup_default(self):
+    def test_failed_start_preserves_backup_default(self):
         routes = self.add_backup_default()
         self.start()
-        self.assertEqual(self.put({"proxy_ports": [18080], "rules": [
-            {"target": "Request", "selector": {"method": "BAD METHOD"}, "actions": {}}]})[0], 500)
+        self.assertEqual(self.put(invalid_method_config())[0], 500)
         self.assertEqual(run("ip", "-4", "route", "show"), routes)
         self.assert_restored()
 
-    def test_review_new_default_wins_with_backup(self):
-        original = json.loads(run("ip", "-j", "-4", "route", "show", "default"))[0]
+    def test_new_default_wins_with_backup(self):
+        original = self.baseline_default_route
         self.add_backup_default()
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-backup-new-route"))[0], 200)
@@ -839,18 +872,23 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assert_restored()
 
     @legacy_only
-    def test_review_existing_nat_chain_is_not_owned(self):
-        wrapper = Path(self.directory.name) / "ebtables-legacy"
+    def test_existing_nat_chain_is_not_owned(self):
         marker = Path(self.directory.name) / "foreign-chain"
-        wrapper.write_text("#!/usr/bin/env python3\nimport os,sys,subprocess\nfrom pathlib import Path\n"
-                           "args=sys.argv[1:]\n"
-                           "if 'nat' in args and '-N' in args:\n"
-                           "    chain=args[args.index('-N')+1]\n"
-                           "    subprocess.check_call(['/usr/sbin/ebtables-legacy']+args)\n"
-                           "    subprocess.check_call(['/usr/sbin/ebtables-legacy','-t','nat','-A',chain,'-j','ACCEPT','-c','17','1700'])\n"
-                           "    Path(" + repr(str(marker)) + ").write_text(chain)\n"
-                           "os.execv('/usr/sbin/ebtables-legacy',['ebtables-legacy']+args)\n")
-        wrapper.chmod(0o755)
+        self.write_executable("ebtables-legacy", f"""#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "nat" in args and "-N" in args:
+    chain = args[args.index("-N") + 1]
+    subprocess.check_call(["/usr/sbin/ebtables-legacy", *args])
+    subprocess.check_call(["/usr/sbin/ebtables-legacy", "-t", "nat", "-A", chain,
+                           "-j", "ACCEPT", "-c", "17", "1700"])
+    Path({str(marker)!r}).write_text(chain)
+os.execv("/usr/sbin/ebtables-legacy", ["ebtables-legacy", *args])
+""")
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-chain-collision"))[0], 500)
         chain = marker.read_text()
@@ -936,8 +974,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-eof-failure"))[0], 200)
         self.assert_connectivity("proxy-eof-failure")
-        self.assertEqual(self.put({"proxy_ports": [18080], "rules": [
-            {"target": "Request", "selector": {"method": "BAD METHOD"}, "actions": {}}]})[0], 500)
+        self.assertEqual(self.put(invalid_method_config())[0], 500)
         self.process.stdin.close()
         self.assertEqual(self.process.wait(timeout=10), 0)
         self.assert_restored()
@@ -967,7 +1004,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
 
     def test_connection_close_repeated_in_batch(self):
         self.start()
-        requests = [self.request({}, connection_close=True) for _ in range(8)]
+        requests = [self.request({}, connection_close=True)] * 8
         requests.append(self.request(proxy_config("proxy-close-repeated")))
         self.process.stdin.write(b"".join(requests))
         self.process.stdin.flush()
@@ -981,7 +1018,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         requests = [self.request({}, connection_close=True),
                     self.request(proxy_config("proxy-close-large"), connection_close=True,
                                  padding=256 * 1024)]
-        requests.extend(self.request({}, connection_close=True, padding=4096) for _ in range(8))
+        requests.extend([self.request({}, connection_close=True, padding=4096)] * 8)
         requests.append(self.request(proxy_config("proxy-close-after-large")))
         self.process.stdin.write(b"".join(requests))
         self.process.stdin.flush()
@@ -1003,11 +1040,9 @@ with opener.open(sys.argv[1], timeout=1) as response:
 
     def test_connection_close_preserves_error_responses(self):
         self.start()
-        invalid = {"proxy_ports": [18080], "rules": [
-            {"target": "Request", "selector": {"method": "BAD METHOD"}, "actions": {}}]}
         self.process.stdin.write(
             self.request("not a configuration", connection_close=True)
-            + self.request(invalid, connection_close=True)
+            + self.request(invalid_method_config(), connection_close=True)
             + self.request(proxy_config("proxy-close-errors")))
         self.process.stdin.flush()
         responses = [self.read_response() for _ in range(3)]

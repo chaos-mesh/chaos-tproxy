@@ -705,7 +705,7 @@ mod tests {
     fn ip_address_add_includes_broadcast_only_when_present() {
         assert_eq!(
             ip_address_add("192.0.2.4/24", Some("192.0.2.255"), "eth0"),
-            vec![
+            [
                 "ip",
                 "address",
                 "add",
@@ -718,7 +718,7 @@ mod tests {
         );
         assert_eq!(
             ip_address_add("192.0.2.4/24", None, "eth0"),
-            vec!["ip", "address", "add", "192.0.2.4/24", "dev", "eth0"]
+            ["ip", "address", "add", "192.0.2.4/24", "dev", "eth0"]
         );
     }
 
@@ -741,6 +741,7 @@ mod tests {
         assert!(!pending);
         assert_eq!(errors.len(), 1);
     }
+
     fn interface(index: u32, name: &str, ips: &[&str], flags: u32) -> NetworkInterface {
         NetworkInterface {
             name: name.into(),
@@ -775,7 +776,7 @@ mod tests {
         let active = interface(3, "veth", &["192.0.2.4/24"], up);
         for interfaces in [
             vec![secondary.clone(), original.clone(), active.clone()],
-            vec![active.clone(), secondary, original],
+            vec![active, secondary, original],
         ] {
             let selected = select_default_interface(interfaces, 3).unwrap();
             assert_eq!(selected.name, "veth");
@@ -808,40 +809,22 @@ mod tests {
 
     #[test]
     fn select_interface_does_not_fall_back_to_secondary_interface() {
-        for invalid_default in [
-            interface(1, "down", &["192.0.2.1/24"], 0),
-            interface(
-                1,
-                "lo",
-                &["127.0.0.1/8"],
-                (libc::IFF_UP | libc::IFF_LOOPBACK) as u32,
-            ),
-            interface(1, "eth0", &["fe80::1/64"], libc::IFF_UP as u32),
+        let up = libc::IFF_UP as u32;
+        let secondary = interface(2, "secondary", &["198.51.100.2/24"], up);
+        for interfaces in [
+            vec![
+                interface(1, "down", &["192.0.2.1/24"], 0),
+                secondary.clone(),
+            ],
+            vec![
+                interface(1, "lo", &["127.0.0.1/8"], up | libc::IFF_LOOPBACK as u32),
+                secondary.clone(),
+            ],
+            vec![interface(1, "eth0", &["fe80::1/64"], up), secondary.clone()],
+            vec![secondary],
         ] {
-            let err = select_default_interface(
-                vec![
-                    invalid_default,
-                    interface(2, "secondary", &["198.51.100.2/24"], libc::IFF_UP as u32),
-                ],
-                1,
-            )
-            .unwrap_err();
+            let err = select_default_interface(interfaces, 1).unwrap_err();
             assert_eq!(err.to_string(), "no valid interface");
         }
-    }
-
-    #[test]
-    fn select_interface_rejects_missing_default_interface() {
-        let err = select_default_interface(
-            vec![interface(
-                2,
-                "secondary",
-                &["198.51.100.2/24"],
-                libc::IFF_UP as u32,
-            )],
-            1,
-        )
-        .unwrap_err();
-        assert_eq!(err.to_string(), "no valid interface");
     }
 }

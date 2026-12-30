@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn test_select_request() {
         let port = 1025;
-        let selector = Selector {
+        let mut selector = Selector {
             port: Some(1025),
             path: None,
             method: None,
@@ -102,30 +102,20 @@ mod tests {
         let req = Request::builder().body(Body::empty()).unwrap();
         assert!(select_request(port, &req, &selector));
 
-        let mut selector = Selector {
-            port: None,
-            path: Some(wildmatch::WildMatch::new("/src")),
-            method: None,
-            code: None,
-            request_headers: None,
-            response_headers: None,
-        };
+        selector.port = None;
         let req = Request::builder()
             .uri("http://www.google.com/src/")
             .body(Body::empty())
             .unwrap();
-        assert!(!select_request(0, &req, &selector));
-
-        selector.path = Some(wildmatch::WildMatch::new("src"));
-        assert!(!select_request(0, &req, &selector));
-
-        selector.path = Some(wildmatch::WildMatch::new("/src/"));
-        assert!(select_request(0, &req, &selector));
-
-        selector.path = Some(wildmatch::WildMatch::new("/src*"));
-        assert!(select_request(0, &req, &selector));
-
-        selector.path = Some(wildmatch::WildMatch::new("/src?"));
-        assert!(select_request(0, &req, &selector));
+        for (pattern, expected) in [
+            ("/src", false),
+            ("src", false),
+            ("/src/", true),
+            ("/src*", true),
+            ("/src?", true),
+        ] {
+            selector.path = Some(wildmatch::WildMatch::new(pattern));
+            assert_eq!(select_request(0, &req, &selector), expected, "{pattern}");
+        }
     }
 }
