@@ -83,39 +83,125 @@ pub fn select_response(
 
 #[cfg(test)]
 mod tests {
-    use http::Request;
-    use hyper::Body;
+    use std::convert::TryInto;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
-    use crate::handler::http::selector::{select_request, Selector};
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::raw_config::RawSelector;
+
+    fn selector(fields: Value) -> Selector {
+        let raw: RawSelector = serde_json::from_value(fields).unwrap();
+        raw.try_into().unwrap()
+    }
 
     #[test]
-    fn test_select_request() {
-        let port = 1025;
-        let mut selector = Selector {
-            port: Some(1025),
-            path: None,
-            method: None,
-            code: None,
-            request_headers: None,
-            response_headers: None,
-        };
-        let req = Request::builder().body(Body::empty()).unwrap();
-        assert!(select_request(port, &req, &selector));
+    fn roles_match_only_their_ipv4_endpoint() {
+        let src = Ipv4Addr::new(192, 0, 2, 1);
+        let dst = Ipv4Addr::new(192, 0, 2, 2);
+        for (role, expected) in [
+            (Role::Client(vec![src]), true),
+            (Role::Client(vec![dst, src]), true),
+            (Role::Client(vec![dst]), false),
+            (Role::Server(vec![dst]), true),
+            (Role::Server(vec![src]), false),
+            (Role::Client(vec![]), false),
+            (Role::Server(vec![]), false),
+        ] {
+            assert_eq!(
+                select_role(&src.into(), &dst.into(), &role),
+                expected,
+                "{role:?}"
+            );
+        }
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        assert!(!select_role(&v6, &dst.into(), &Role::Server(vec![dst])));
+        assert!(!select_role(&src.into(), &v6, &Role::Client(vec![src])));
+    }
 
-        selector.port = None;
-        let req = Request::builder()
-            .uri("http://www.google.com/src/")
+    #[test]
+    fn request_matches_path_without_query_and_requires_all_headers() {
+        let request = Request::post("http://example.com/src/?q=1")
+            .header("x-tag", "first")
+            .header("x-tag", "Second")
+            .header("x-id", "42")
             .body(Body::empty())
             .unwrap();
-        for (pattern, expected) in [
-            ("/src", false),
-            ("src", false),
-            ("/src/", true),
-            ("/src*", true),
-            ("/src?", true),
+        for (fields, expected) in [
+            (json!({}), true),
+            (json!({"port": 8080, "method": "POST"}), true),
+            (json!({"port": 80}), false),
+            (json!({"method": "GET"}), false),
+            (json!({"path": "/src"}), false),
+            (json!({"path": "src"}), false),
+            (json!({"path": "/src/"}), true),
+            (json!({"path": "/Src/"}), false),
+            (json!({"path": "/src*"}), true),
+            (json!({"path": "/src?"}), true),
+            (
+                json!({"request_headers": {"X-Tag": "Second", "x-id": "42"}}),
+                true,
+            ),
+            (
+                json!({"request_headers": {"x-tag": "second", "x-id": "42"}}),
+                false,
+            ),
+            (
+                json!({"request_headers": {"x-tag": "first", "missing": "42"}}),
+                false,
+            ),
+            (
+                json!({"code": 404, "response_headers": {"x-id": "other"}}),
+                true,
+            ),
         ] {
-            selector.path = Some(wildmatch::WildMatch::new(pattern));
-            assert_eq!(select_request(0, &req, &selector), expected, "{pattern}");
+            assert_eq!(
+                select_request(8080, &request, &selector(fields.clone())),
+                expected,
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_checks_each_condition_against_the_correct_side() {
+        let request = Request::post("/items/1?x=2")
+            .header("x-id", "request")
+            .body(Body::empty())
+            .unwrap();
+        let response = Response::builder()
+            .status(201)
+            .header("x-id", "response")
+            .body(Body::empty())
+            .unwrap();
+        let matches = |fields| {
+            select_response(
+                8080,
+                request.uri(),
+                request.method(),
+                request.headers(),
+                &response,
+                &selector(fields),
+            )
+        };
+        let all = json!({
+            "port": 8080, "path": "/items/*", "method": "POST", "code": 201,
+            "request_headers": {"x-id": "request"}, "response_headers": {"x-id": "response"}
+        });
+        assert!(matches(json!({})));
+        assert!(matches(all.clone()));
+        for (field, wrong) in [
+            ("port", json!(80)),
+            ("path", json!("/other")),
+            ("method", json!("GET")),
+            ("code", json!(200)),
+            ("request_headers", json!({"x-id": "response"})),
+            ("response_headers", json!({"x-id": "request"})),
+        ] {
+            let mut fields = all.clone();
+            fields[field] = wrong;
+            assert!(!matches(fields), "{}", field);
         }
     }
 }

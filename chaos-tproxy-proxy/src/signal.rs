@@ -11,11 +11,29 @@ impl Signals {
             .into_iter()
             .map(|kind| signal(*kind))
             .collect::<Result<Vec<_>, _>>()?;
+        if signals.is_empty() {
+            return Err(anyhow::anyhow!("no signals configured"));
+        }
         Ok(Self(signals))
     }
 
     pub async fn wait(&mut self) -> anyhow::Result<()> {
         select_all(self.0.iter_mut().map(|sig| Box::pin(sig.recv()))).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn requires_at_least_one_signal() {
+        let error = match Signals::from_kinds(&[]) {
+            Err(error) => error,
+            Ok(_) => panic!("accepted an empty signal list"),
+        };
+        assert_eq!(error.to_string(), "no signals configured");
+        Signals::from_kinds(&[SignalKind::user_defined1()]).unwrap();
     }
 }

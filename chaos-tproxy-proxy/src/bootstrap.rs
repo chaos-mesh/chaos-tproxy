@@ -123,6 +123,7 @@ mod tests {
         result.unwrap();
         server.clear().unwrap();
         assert!(!path.exists());
+        server.clear().unwrap();
     }
 
     #[tokio::test]
@@ -140,13 +141,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_and_malformed_replies_are_failures() {
+    async fn failure_message_is_limited_to_4096_unicode_characters() {
+        let (sender, mut receiver) = UnixStream::pair().unwrap();
+        let completion = StartupCompletion(sender);
+        let error = anyhow!("{}end", "错".repeat(4096));
+        let mut reply = Vec::new();
+        let (sent, read) =
+            tokio::join!(completion.failed(&error), receiver.read_to_end(&mut reply));
+        sent.unwrap();
+        read.unwrap();
+        let message = match serde_json::from_slice(&reply).unwrap() {
+            StartupReply::Failed(message) => message,
+            StartupReply::Ready => panic!("expected startup failure"),
+        };
+        assert_eq!(message, "错".repeat(4096));
+    }
+
+    #[tokio::test]
+    async fn closed_malformed_and_oversized_replies_are_failures() {
+        let oversized = vec![b'x'; MAX_REPLY_BYTES + 1];
         for (reply, expected) in [
             (
                 b"".as_slice(),
                 "proxy closed bootstrap socket before reporting readiness",
             ),
             (b"not json".as_slice(), "invalid proxy startup reply"),
+            (
+                oversized.as_slice(),
+                "proxy startup reply exceeds size limit",
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("bootstrap.sock");

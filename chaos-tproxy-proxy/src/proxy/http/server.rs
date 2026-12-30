@@ -58,8 +58,13 @@ impl HttpServer {
                     return Ok(());
                 }
             }?;
-            let addr_remote = stream.peer_addr()?;
-            let addr_local = stream.local_addr()?;
+            let (addr_remote, addr_local) = match (stream.peer_addr(), stream.local_addr()) {
+                (Ok(remote), Ok(local)) => (remote, local),
+                (Err(err), _) | (_, Err(err)) => {
+                    debug!("Skipping connection after address lookup failed: {}", err);
+                    continue;
+                }
+            };
             debug!(target : "Accept streaming", "remote={:?}, local={:?}",addr_remote, addr_local);
             if let Some(tls_config) = &self.config.tls_config {
                 let tls_client_config = Arc::new(tls_config.tls_client_config.clone());
@@ -169,10 +174,7 @@ pub async fn serve_http_with_error_return(
                             debug!("Bind local addrs.");
                             let mut client_stream = socket.connect(addr_target).await?;
                             debug!("Connected target addrs.");
-                            client_stream
-                                .write_all(part.read_buf.as_ref())
-                                .await
-                                .unwrap();
+                            client_stream.write_all(part.read_buf.as_ref()).await?;
                             tokio::io::copy_bidirectional(&mut part.io, &mut client_stream).await?;
                             Ok(())
                         }
@@ -359,5 +361,212 @@ impl Service<Request<Body>> for HttpService {
     #[inline]
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         Box::pin(self.clone().handle(request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::TryFrom;
+    use std::io;
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use futures::task::noop_waker;
+    use serde_json::{json, Value};
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::proxy::http::config::TLSConfig;
+    use crate::raw_config::{RawConfig, RawFile, Role, TLSRawConfig};
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    fn config(rules: Value) -> Config {
+        Config::try_from(RawConfig {
+            rules: serde_json::from_value(rules).unwrap(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn tls_config() -> TLSConfig {
+        TLSConfig::try_from(TLSRawConfig {
+            cert_file: RawFile::Contents(include_bytes!("../../../testdata/tls.crt").to_vec()),
+            key_file: RawFile::Contents(include_bytes!("../../../testdata/tls-pkcs1.key").to_vec()),
+            ca_file: None,
+        })
+        .unwrap()
+    }
+
+    fn service(rules: Value) -> HttpService {
+        // Distinct loopback addresses for role checks, destination port zero for failed forwards.
+        HttpService::new(
+            SocketAddr::from(([127, 0, 0, 2], 0)),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::new(config(rules).http_config),
+            None,
+        )
+    }
+
+    #[test]
+    fn role_uses_remote_for_client_and_target_for_server() {
+        let mut service = service(json!([]));
+        let debug = format!("{service:?}");
+        assert!(debug.contains(&service.remote.to_string()));
+        assert!(debug.contains(&service.target.to_string()));
+        let remote = Ipv4Addr::new(127, 0, 0, 2);
+        let target = Ipv4Addr::LOCALHOST;
+        for (role, expected) in [
+            (None, true),
+            (Some(Role::Client(vec![remote])), true),
+            (Some(Role::Client(vec![target])), false),
+            (Some(Role::Server(vec![target])), true),
+            (Some(Role::Server(vec![remote])), false),
+        ] {
+            Arc::make_mut(&mut service.config).role = role;
+            assert_eq!(service.role_ok(), expected, "{:?}", service.config.role);
+        }
+    }
+
+    #[tokio::test]
+    async fn request_rules_match_original_path_and_abort_before_forwarding() {
+        let mut service = service(json!([
+            {"target": "Request", "selector": {"path": "/old"},
+             "actions": {"replace": {"path": "/new"}}},
+            {"target": "Request", "selector": {"path": "/old"}, "actions": {"abort": true}}
+        ]));
+        let waker = noop_waker();
+        assert!(matches!(
+            service.poll_ready(&mut Context::from_waker(&waker)),
+            Poll::Ready(Ok(()))
+        ));
+        // If the abort is skipped, URI reconstruction will reject this Host.
+        let request = Request::get("/old")
+            .header(HOST, "bad host")
+            .body(Body::empty())
+            .unwrap();
+        let error = service.call(request).await.unwrap_err();
+        assert_eq!(error.to_string(), "Abort applied");
+    }
+
+    #[tokio::test]
+    async fn invalid_host_fails_before_forwarding() {
+        let request = Request::get("/")
+            .header(HOST, "bad host")
+            .body(Body::empty())
+            .unwrap();
+        let error = service(json!([])).handle(request).await.unwrap_err();
+        assert!(error.is::<http::uri::InvalidUri>());
+    }
+
+    #[tokio::test]
+    async fn failed_http_and_https_forwards_return_bad_gateway() {
+        for tls in [None, Some(Arc::new(tls_config().tls_client_config))] {
+            let mut service = service(json!([]));
+            service.tls_client_config = tls;
+            let request = Request::get("/")
+                .header(HOST, "localhost")
+                .body(Body::empty())
+                .unwrap();
+            let response = service.handle(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_rules_match_modified_request_and_original_bad_gateway() {
+        let service = service(json!([
+            {"target": "Request", "selector": {}, "actions": {"replace": {
+                "path": "/new", "method": "POST", "headers": {"x-tag": "changed"}
+            }}},
+            {"target": "Response", "selector": {
+                "path": "/new", "method": "POST", "request_headers": {"x-tag": "changed"}, "code": 502
+            }, "actions": {"replace": {"code": 503}}},
+            {"target": "Response", "selector": {"code": 502},
+             "actions": {"replace": {"headers": {"x-error": "upstream"}}}}
+        ]));
+        let request = Request::get("/old").body(Body::empty()).unwrap();
+        let response = service.handle(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["x-error"], "upstream");
+    }
+
+    async fn connected_pair(bytes: &[u8]) -> (TcpStream, TcpStream) {
+        let (listener, addr) = TcpListener::loopback().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let server = listener.accept().await.unwrap();
+        client.write_all(bytes).await.unwrap();
+        (client, server)
+    }
+
+    async fn assert_closed_without_response(mut client: TcpStream) {
+        let n = timeout(TIMEOUT, client.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn abort_closes_http_exchange_without_a_response() {
+        let (client, stream) = connected_pair(GET).await;
+        let service = service(json!([
+            {"target": "Request", "selector": {}, "actions": {"abort": true}}
+        ]));
+        timeout(TIMEOUT, serve_http_with_error_return(stream, &service))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_closed_without_response(client).await;
+    }
+
+    #[tokio::test]
+    async fn non_http_bytes_propagate_raw_tcp_socket_failure() {
+        // Keep the peer's address occupied even on hosts that allow IP_TRANSPARENT.
+        let (_client, stream) = connected_pair(b"\x00not HTTP\r\n\r\n").await;
+        let service = service(json!([]));
+        let error = timeout(TIMEOUT, serve_http_with_error_return(stream, &service))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is::<io::Error>());
+    }
+
+    #[tokio::test]
+    async fn tls_rejects_plaintext_before_serving_http() {
+        let (_client, stream) = connected_pair(GET).await;
+        let acceptor = TlsAcceptor::from(Arc::new(tls_config().tls_server_config));
+        let service = service(json!([]));
+        let error = timeout(TIMEOUT, serve_https(stream, &service, acceptor))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn server_dispatches_connections_until_shutdown() {
+        let (listener, addr) = TcpListener::loopback().await;
+        let mut server = HttpServer {
+            listener,
+            config: config(json!([
+                {"target": "Request", "selector": {}, "actions": {"abort": true}}
+            ])),
+        };
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(async move { server.serve(rx).await });
+        for _ in 0..2 {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(GET).await.unwrap();
+            assert_closed_without_response(client).await;
+        }
+        tx.send(()).unwrap();
+        timeout(TIMEOUT, task).await.unwrap().unwrap().unwrap();
     }
 }

@@ -262,17 +262,163 @@ pub async fn apply_response_action(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::convert::TryInto;
+    use std::convert::{Infallible, TryInto};
+    use std::time::{Duration, Instant};
 
+    use futures::{stream, FutureExt};
+    use http::header::CONTENT_LENGTH;
     use http::{Request, Response, Uri};
+    use hyper::body::to_bytes;
     use hyper::Body;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::{
         append_queries, apply_request_action, apply_response_action, replace_path, replace_queries,
         Actions,
     };
     use crate::raw_config::RawActions;
+
+    fn actions(fields: Value) -> Actions {
+        let raw: RawActions = serde_json::from_value(fields).unwrap();
+        raw.try_into().unwrap()
+    }
+
+    #[tokio::test]
+    async fn abort_returns_immediately_before_delay_or_invalid_json() {
+        let actions = actions(json!({
+            "abort": true, "delay": "1s",
+            "patch": {"body": {"contents": {"type": "JSON", "value": "{}"}}}
+        }));
+        let request = apply_request_action(Request::new(Body::from("!")), &actions);
+        let response = apply_response_action(Response::new(Body::from("!")), &actions);
+        for error in [
+            request.now_or_never().unwrap().unwrap_err(),
+            response.now_or_never().unwrap().unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "Abort applied");
+        }
+    }
+
+    #[tokio::test]
+    async fn delay_applies_to_requests_and_responses() {
+        let actions = actions(json!({"delay": "1ms"}));
+        let start = Instant::now();
+        apply_request_action(Request::new(Body::empty()), &actions)
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(1));
+        let start = Instant::now();
+        apply_response_action(Response::new(Body::empty()), &actions)
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(1));
+    }
+
+    #[tokio::test]
+    async fn request_replaces_method_path_headers_and_body() {
+        for (kind, value, expected) in [
+            ("TEXT", "new", &b"new"[..]),
+            ("BASE64", "AP8=", &b"\0\xff"[..]),
+        ] {
+            let actions = actions(json!({"replace": {
+                "method": "PUT", "path": "/new", "headers": {"X-Tag": "new"},
+                "body": {"contents": {"type": kind, "value": value}}
+            }}));
+            let request = Request::get("/old?q=1")
+                .header("x-tag", "old")
+                .header(CONTENT_LENGTH, "4")
+                .body(Body::from("body"))
+                .unwrap();
+            let request = apply_request_action(request, &actions).await.unwrap();
+            assert_eq!(request.method(), "PUT");
+            assert_eq!(request.uri(), "/new?q=1");
+            assert_eq!(request.headers()["x-tag"], "new");
+            assert!(!request.headers().contains_key(CONTENT_LENGTH));
+            assert_eq!(&to_bytes(request.into_body()).await.unwrap()[..], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_replaces_status_headers_and_body() {
+        let actions = actions(json!({"replace": {
+            "code": 503, "headers": {"x-tag": "new"},
+            "body": {"contents": {"type": "TEXT", "value": "unavailable"}}
+        }}));
+        let response = Response::builder()
+            .header("x-tag", "old")
+            .header(CONTENT_LENGTH, "4")
+            .body(Body::from("body"))
+            .unwrap();
+        let response = apply_response_action(response, &actions).await.unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["x-tag"], "new");
+        assert!(!response.headers().contains_key(CONTENT_LENGTH));
+        assert_eq!(to_bytes(response.into_body()).await.unwrap(), "unavailable");
+    }
+
+    #[tokio::test]
+    async fn merge_patch_reads_all_chunks_and_removes_stale_lengths() {
+        let patch = json!({"nested": {"drop": null, "new": 3}, "list": [9]});
+        let actions = actions(json!({"patch": {"body": {"contents": {
+            "type": "JSON", "value": patch.to_string()
+        }}}}));
+        let body = || {
+            Body::wrap_stream(stream::iter([
+                Ok::<_, Infallible>(r#"{"nested":{"keep":1,"drop":"#),
+                Ok(r#"2},"list":[1,2]}"#),
+            ]))
+        };
+        let request = Request::builder()
+            .header(CONTENT_LENGTH, "43")
+            .body(body())
+            .unwrap();
+        let response = Response::builder()
+            .header(CONTENT_LENGTH, "43")
+            .body(body())
+            .unwrap();
+        let request = apply_request_action(request, &actions).await.unwrap();
+        let response = apply_response_action(response, &actions).await.unwrap();
+        assert!(!request.headers().contains_key(CONTENT_LENGTH));
+        assert!(!response.headers().contains_key(CONTENT_LENGTH));
+        for body in [request.into_body(), response.into_body()] {
+            let value: Value = serde_json::from_slice(&to_bytes(body).await.unwrap()).unwrap();
+            assert_eq!(value, json!({"nested": {"keep": 1, "new": 3}, "list": [9]}));
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_patch_uses_replacement_body_and_propagates_invalid_json() {
+        let patch = json!({"body": {"contents": {"type": "JSON", "value": r#"{"b":2}"#}}});
+        let request = || Request::new(Body::from("invalid"));
+        let response = || Response::new(Body::from("invalid"));
+        let patch_only = actions(json!({"patch": patch}));
+        assert!(apply_request_action(request(), &patch_only)
+            .await
+            .unwrap_err()
+            .is::<serde_json::Error>());
+        assert!(apply_response_action(response(), &patch_only)
+            .await
+            .unwrap_err()
+            .is::<serde_json::Error>());
+
+        let both = actions(json!({
+            "replace": {"body": {"contents": {"type": "TEXT", "value": r#"{"a":1}"#}}},
+            "patch": patch
+        }));
+        for body in [
+            apply_request_action(request(), &both)
+                .await
+                .unwrap()
+                .into_body(),
+            apply_response_action(response(), &both)
+                .await
+                .unwrap()
+                .into_body(),
+        ] {
+            let value: Value = serde_json::from_slice(&to_bytes(body).await.unwrap()).unwrap();
+            assert_eq!(value, json!({"a": 1, "b": 2}));
+        }
+    }
 
     #[test]
     fn test_append_queries() {
@@ -300,13 +446,11 @@ mod tests {
 
     #[tokio::test]
     async fn request_patch_appends_configured_duplicate_headers() {
-        let raw: RawActions = serde_json::from_value(json!({
+        let actions = actions(json!({
             "patch": {
                 "headers": [["X-Tag", "first"], ["x-tag", "second"]]
             }
-        }))
-        .unwrap();
-        let actions: Actions = raw.try_into().unwrap();
+        }));
         let request = Request::builder()
             .header("x-tag", "original")
             .body(Body::empty())
@@ -326,13 +470,11 @@ mod tests {
 
     #[tokio::test]
     async fn response_patch_appends_configured_duplicate_headers() {
-        let raw: RawActions = serde_json::from_value(json!({
+        let actions = actions(json!({
             "patch": {
                 "headers": [["Set-Cookie", "first=1"], ["set-cookie", "second=2"]]
             }
-        }))
-        .unwrap();
-        let actions: Actions = raw.try_into().unwrap();
+        }));
         let response = Response::builder()
             .header("set-cookie", "original=0")
             .body(Body::empty())
@@ -418,12 +560,10 @@ mod tests {
 
     #[tokio::test]
     async fn request_replaces_queries_before_appending_patch_pairs() {
-        let raw: RawActions = serde_json::from_value(json!({
+        let actions = actions(json!({
             "replace": {"queries": {"page": "2"}},
             "patch": {"queries": [["tag", "c"], ["page", "4"]]}
-        }))
-        .unwrap();
-        let actions: Actions = raw.try_into().unwrap();
+        }));
         let request = Request::builder()
             .uri("/items?tag=a&page=1&tag=b&page=3")
             .body(Body::empty())

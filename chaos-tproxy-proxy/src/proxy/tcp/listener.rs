@@ -72,3 +72,50 @@ pub fn is_connection_error(e: &io::Error) -> bool {
             | io::ErrorKind::ConnectionReset
     )
 }
+
+#[cfg(test)]
+impl TcpListener {
+    pub(crate) async fn loopback() -> (Self, SocketAddr) {
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (
+            Self {
+                listener,
+                tcp_nodelay: true,
+            },
+            addr,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn only_per_connection_errors_are_retried() {
+        for (kind, expected) in [
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::ConnectionAborted, true),
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::TimedOut, false),
+            (ErrorKind::Other, false),
+        ] {
+            assert_eq!(is_connection_error(&kind.into()), expected, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_applies_nodelay_to_each_stream() {
+        let (mut listener, addr) = TcpListener::loopback().await;
+        for enabled in [false, true] {
+            listener.set_nodelay(enabled);
+            let _client = TcpStream::connect(addr).await.unwrap();
+            let stream = listener.accept().await.unwrap();
+            assert_eq!(stream.nodelay().unwrap(), enabled);
+        }
+    }
+}
