@@ -63,9 +63,16 @@ class LifecycleTests(unittest.TestCase):
         return {item["ifname"] for item in json.loads(run("ip", "-j", "link", "show"))}
 
     def addresses(self):
-        return sorted((item["ifname"], address["local"], address["prefixlen"])
-                      for item in json.loads(run("ip", "-j", "-4", "address", "show"))
-                      for address in item["addr_info"])
+        return sorted(
+            ((item["ifname"], address["local"], address["prefixlen"], address.get("broadcast"))
+             for item in json.loads(run("ip", "-j", "-4", "address", "show"))
+             for address in item["addr_info"]),
+            key=lambda item: (item[0], item[1], item[2], item[3] is not None, item[3] or ""),
+        )
+
+    def default_address(self):
+        device = json.loads(run("ip", "-j", "-4", "route", "show", "default"))[0]["dev"]
+        return next(item for item in self.baseline_addresses if item[0] == device)
 
     def start(self, env=None, file_config=None):
         args = [BINARY, "-v"]
@@ -456,6 +463,43 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assertEqual(self.put({})[0], 200)
         self.assert_restored()
 
+    def test_stop_restores_broadcast(self):
+        self.assert_broadcast_restored("+")
+
+    def test_stop_without_broadcast(self):
+        self.assert_broadcast_restored(None)
+
+    def test_stop_restores_custom_broadcast(self):
+        self.assert_broadcast_restored("192.0.2.123")
+
+    def assert_broadcast_restored(self, broadcast):
+        device, address, prefix, _ = self.default_address()
+        cidr = f"{address}/{prefix}"
+        if broadcast == "+":
+            broadcast = str(ipaddress.ip_interface(cidr).network.broadcast_address)
+        options = ["broadcast", broadcast] if broadcast else []
+        run("ip", "address", "del", cidr, "dev", device)
+        run("ip", "address", "add", cidr, *options, "dev", device)
+        run("ip", "route", "replace", *shlex.split(self.baseline_default))
+        self.baseline_addresses = self.addresses()
+        self.assertIn((device, address, prefix, broadcast), self.baseline_addresses)
+        route_command = ("ip", "-j", "-4", "route", "show", "table", "all")
+        routes = json.loads(run(*route_command))
+        self.assert_connectivity()
+
+        self.start()
+        status, error = self.put(proxy_config("proxy-broadcast"))
+        self.assertEqual(status, 200, error)
+        self.assert_connectivity("proxy-broadcast")
+        with self.subTest("proxied address"):
+            self.assertEqual([(bits, brd) for _, ip, bits, brd in self.addresses() if ip == address],
+                             [(prefix, broadcast)])
+        status, error = self.put({})
+        self.assertEqual(status, 200, error)
+        with self.subTest("routes"):
+            self.assertCountEqual(json.loads(run(*route_command)), routes)
+        self.assert_restored()
+
     def test_stop_preserves_new_route(self):
         self.start()
         self.assertEqual(self.put({"proxy_ports": [8080]})[0], 200)
@@ -496,7 +540,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assert_restored()
 
     def test_stop_restores_connected_route_alternative(self):
-        device, address, prefix = next(item for item in self.baseline_addresses if item[0] != "lo")
+        device, address, prefix, _ = self.default_address()
         subnet = str(ipaddress.ip_network(address + "/" + str(prefix), strict=False))
         run("ip", "route", "add", subnet, "dev", device, "metric", "111")
         original = run("ip", "-4", "route", "show", subnet)
@@ -507,7 +551,7 @@ with opener.open(sys.argv[1], timeout=1) as response:
         self.assert_restored()
 
     def test_stop_restores_connected_route_without_kernel_default(self):
-        device, address, prefix = next(item for item in self.baseline_addresses if item[0] != "lo")
+        device, address, prefix, _ = self.default_address()
         subnet = str(ipaddress.ip_network(address + "/" + str(prefix), strict=False))
         run("ip", "route", "add", subnet, "dev", device, "metric", "111")
         run("ip", "route", "del", subnet, "dev", device, "proto", "kernel")
