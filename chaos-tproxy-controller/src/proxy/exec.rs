@@ -210,6 +210,8 @@ async fn stop_child(child: &mut Child) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
     use super::*;
 
     #[tokio::test]
@@ -220,11 +222,12 @@ mod tests {
         let error = wait_for_startup(&mut child, &bootstrap, Duration::from_secs(1))
             .await
             .unwrap_err();
+        let status = child.try_wait().unwrap().unwrap();
+        assert_eq!(status.code(), Some(17));
         assert_eq!(
             error.to_string(),
-            "proxy exited before readiness: exit status: 17"
+            format!("proxy exited before readiness: {status}")
         );
-        assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(17));
         bootstrap.clear().unwrap();
     }
 
@@ -243,7 +246,6 @@ mod tests {
         assert_eq!(error.to_string(), "timed out waiting for proxy readiness");
         stop_child(&mut child).await.unwrap();
         bootstrap.clear().unwrap();
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             child.try_wait().unwrap().unwrap().signal(),
             Some(libc::SIGINT)
