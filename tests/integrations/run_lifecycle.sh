@@ -4,9 +4,8 @@ image="${1:-chaos-tproxy-lifecycle-test}"
 results="${2:-$(mktemp -d)}"
 mkdir -p "$results"
 : > "$results/results.tsv"
-run_id="chaos-tproxy-lifecycle-$$"
-network="$run_id"
-backend="${run_id}-backend"
+network="chaos-tproxy-lifecycle-$$"
+backend="${network}-backend"
 current=""
 firewall="${TPROXY_TEST_BACKEND:-nft}"
 case "$firewall" in
@@ -46,7 +45,7 @@ else:
 '
 failed=0
 for case in $cases; do
-    current="${run_id}-${case}"
+    current="${network}-${case}"
     result=0
     docker run --rm --privileged --network "$network" --name "$current" \
         -e "TPROXY_TEST_BACKEND=$firewall" \

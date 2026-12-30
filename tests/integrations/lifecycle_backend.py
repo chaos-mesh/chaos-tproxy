@@ -6,8 +6,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = (json.dumps({"path": self.path, "headers": self.headers.get_all("X-Repeated", [])}).encode()
-                if self.path.startswith("/echo") else b"network-ok\n")
+        if self.path.startswith("/echo"):
+            body = json.dumps({
+                "path": self.path,
+                "headers": self.headers.get_all("X-Repeated", []),
+            }).encode()
+        else:
+            body = b"network-ok\n"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Tproxy-Test", self.headers.get("X-Tproxy-Test", "direct"))
