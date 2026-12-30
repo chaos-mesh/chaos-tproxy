@@ -331,8 +331,8 @@ mod test {
     fn route(destination: [u8; 4], prefix: u8, device: u32, metric: u32) -> RouteMessage {
         let mut route = RouteMessage::default();
         route.header.address_family = libc::AF_INET as u8;
-        route.header.table = 254;
-        route.header.kind = 1;
+        route.header.table = RT_TABLE_MAIN;
+        route.header.kind = RTN_UNICAST;
         route.header.destination_prefix_length = prefix;
         route.nlas = vec![
             Nla::Destination(destination.to_vec()),
@@ -344,8 +344,8 @@ mod test {
 
     fn connected_route() -> RouteMessage {
         let mut connected = route([192, 0, 2, 0], 24, 2, 0);
-        connected.header.protocol = 2;
-        connected.header.scope = 253;
+        connected.header.protocol = RTPROT_KERNEL;
+        connected.header.scope = RT_SCOPE_LINK;
         connected
             .nlas
             .retain(|nla| !matches!(nla, Nla::Priority(_)));
@@ -372,20 +372,21 @@ mod test {
     #[test]
     fn generated_connected_route_is_removed_before_restoring_original_alternatives() {
         let connected = connected_route();
+        let mut pending = generated_address_route(&[], "192.0.2.10/24".parse().unwrap(), 2);
+        assert_eq!(pending, Some(connected.clone()));
+        assert_eq!(
+            address_route_to_remove(&mut pending, from_ref(&connected)),
+            Some(connected.clone())
+        );
+
         for metric in [0, 111] {
             let alternative = route([192, 0, 2, 0], 24, 2, metric);
             for originals in [
                 vec![alternative.clone()],
                 vec![connected.clone(), alternative.clone()],
             ] {
-                let mut pending = generated_address_route(&[], "192.0.2.10/24".parse().unwrap(), 2);
-                assert_eq!(pending, Some(connected.clone()));
-                let mut current = vec![connected.clone()];
-                let removal = address_route_to_remove(&mut pending, &current);
-                assert_eq!(removal, Some(connected.clone()));
-                current.retain(|route| Some(route) != removal.as_ref());
                 assert_eq!(
-                    restoration_plan(&originals, &current, &originals, &mut Vec::new()),
+                    restoration_plan(&originals, &[], &originals, &mut Vec::new()),
                     originals
                 );
             }
@@ -415,7 +416,7 @@ mod test {
                 from_ref(&connected),
                 &mut Vec::new(),
             ),
-            Vec::<RouteMessage>::new()
+            []
         );
     }
 
@@ -425,28 +426,18 @@ mod test {
         let alternative = route([192, 0, 2, 0], 24, 2, 111);
         let foreign = route([192, 0, 2, 0], 24, 2, 222);
         let mut pending = generated_address_route(&[], "192.0.2.10/24".parse().unwrap(), 2);
-        let mut current = vec![connected.clone(), foreign.clone()];
-        let removal = address_route_to_remove(&mut pending, &current);
-        assert_eq!(removal, Some(connected));
-        current.retain(|route| Some(route) != removal.as_ref());
-        assert_eq!(current, vec![foreign]);
         assert_eq!(
-            restoration_plan(
-                from_ref(&alternative),
-                &current,
-                from_ref(&alternative),
-                &mut Vec::new(),
-            ),
-            Vec::<RouteMessage>::new()
+            address_route_to_remove(&mut pending, &[connected.clone(), foreign.clone()]),
+            Some(connected)
         );
         assert_eq!(
             restoration_plan(
                 from_ref(&alternative),
-                &[],
+                from_ref(&foreign),
                 from_ref(&alternative),
                 &mut Vec::new(),
             ),
-            vec![alternative]
+            []
         );
     }
 
@@ -471,11 +462,6 @@ mod test {
         let mut device = connected.clone();
         device.nlas.retain(|nla| !matches!(nla, Nla::Oif(_)));
         device.nlas.push(Nla::Oif(7));
-        let mut pending = Some(connected.clone());
-        assert_eq!(
-            address_route_to_remove(&mut pending, from_ref(&connected)),
-            Some(connected.clone())
-        );
         for foreign in [
             metric, gateway, table, source, protocol, scope, kind, device,
         ] {
@@ -531,8 +517,6 @@ mod test {
 
     #[test]
     fn multipath_device_check_rejects_truncated_and_zero_length_hops() {
-        let valid = multipath_route(&[(7, 1), (2, 2)]);
-        assert!(route_uses_device(&valid, 2));
         for bytes in [Vec::new(), vec![0; 8], vec![16, 0, 0, 0, 2, 0, 0, 0]] {
             let mut invalid = route([198, 51, 100, 0], 24, 7, 0);
             invalid.nlas.push(Nla::MultiPath(bytes));
@@ -604,7 +588,7 @@ mod test {
                 &baseline,
                 &mut Vec::new(),
             ),
-            Vec::<RouteMessage>::new()
+            []
         );
         assert_eq!(
             restoration_plan(from_ref(&original), &[backup], &baseline, &mut Vec::new()),
@@ -629,7 +613,7 @@ mod test {
                     from_ref(&original),
                     &mut restored,
                 ),
-                Vec::<RouteMessage>::new()
+                []
             );
             assert_eq!(restored, vec![original.clone()]);
         }
@@ -643,31 +627,23 @@ mod test {
     fn late_captured_present_routes_are_recorded_before_missing_alternatives_are_planned() {
         let pending = route([0; 4], 0, 2, 0);
         let late = route([0; 4], 0, 2, 100);
+        let baseline = from_ref(&pending);
+        let current = from_ref(&late);
         for displaced in [
             vec![pending.clone(), late.clone()],
             vec![late.clone(), pending.clone()],
         ] {
             let mut restored = Vec::new();
             assert_eq!(
-                restoration_plan(
-                    &displaced,
-                    from_ref(&late),
-                    from_ref(&pending),
-                    &mut restored,
-                ),
-                vec![pending.clone()]
+                restoration_plan(&displaced, current, baseline, &mut restored),
+                baseline
             );
-            assert_eq!(restored, vec![late.clone()]);
+            assert_eq!(restored, current);
             assert_eq!(
-                restoration_plan(
-                    from_ref(&pending),
-                    from_ref(&late),
-                    from_ref(&pending),
-                    &mut restored,
-                ),
-                vec![pending.clone()]
+                restoration_plan(baseline, current, baseline, &mut restored),
+                baseline
             );
-            assert_eq!(restored, vec![late.clone()]);
+            assert_eq!(restored, current);
         }
     }
 
@@ -765,7 +741,7 @@ mod test {
                 from_ref(&pending),
                 &mut vec![restored],
             ),
-            Vec::<RouteMessage>::new()
+            []
         );
     }
 
@@ -783,7 +759,7 @@ mod test {
                 from_ref(&original),
                 &mut Vec::new(),
             ),
-            Vec::<RouteMessage>::new()
+            []
         );
         assert_eq!(
             restoration_plan(
@@ -825,7 +801,7 @@ mod test {
                 from_ref(&original),
                 &mut Vec::new(),
             ),
-            Vec::<RouteMessage>::new()
+            []
         );
     }
 
@@ -844,7 +820,7 @@ mod test {
         assert_eq!(originals, vec![original]);
     }
 
-    #[ignore]
+    #[ignore = "deletes IPv4 routes; run only in a disposable Linux network namespace"]
     #[tokio::test]
     async fn test_get_del_routes() {
         let (conn, mut handle, _) = new_connection().unwrap();
