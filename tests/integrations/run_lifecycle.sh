@@ -47,7 +47,16 @@ failed=0
 for case in $cases; do
     current="${network}-${case}"
     result=0
+    cov_args=()
+    if [[ -n "${TPROXY_COVERAGE_DIR:-}" ]]; then
+        mkdir -p "$TPROXY_COVERAGE_DIR"
+        cov_args=(
+            -v "$TPROXY_COVERAGE_DIR:/coverage"
+            -e "LLVM_PROFILE_FILE=/coverage/${firewall}-${case}-%p-%m.profraw"
+        )
+    fi
     docker run --rm --privileged --network "$network" --name "$current" \
+        ${cov_args[@]+"${cov_args[@]}"} \
         -e "TPROXY_TEST_BACKEND=$firewall" \
         -e CHAOS_TPROXY_TEST_ISOLATED=1 -e "TPROXY_TEST_URL=http://${backend_ip}:18080/" \
         "$image" /tests/test_lifecycle.py "LifecycleTests.$case" > "$results/$case.log" 2>&1 || result=$?

@@ -15,8 +15,9 @@ RUN --mount=type=cache,id=tproxy-apt-cache-bookworm-${TARGETARCH},target=/var/ca
 
 COPY . /tproxy-build
 WORKDIR /tproxy-build
+ARG RUSTFLAGS=""
 RUN --mount=type=cache,id=tproxy-target-bookworm-${TARGETARCH},target=/tproxy-build/target,sharing=locked \
     --mount=type=cache,id=/root/.cargo/registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=/root/.cargo/git,target=/usr/local/cargo/git \
-    cargo build --locked --release --all && \
+    RUSTFLAGS="$RUSTFLAGS" cargo build --locked --release --all && \
     cp /tproxy-build/target/release/chaos-tproxy /tproxy
