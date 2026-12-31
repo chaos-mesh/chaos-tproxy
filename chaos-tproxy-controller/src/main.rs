@@ -9,7 +9,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::cmd::command_line::{get_config_from_opt, Opt};
 use crate::cmd::interactive::handler::ConfigServer;
-use crate::proxy::exec::Proxy;
+use crate::proxy::exec::{Proxy, ReloadStatus};
 
 pub mod cmd;
 pub mod proxy;
@@ -44,10 +44,27 @@ async fn main() -> anyhow::Result<()> {
         let cfg = get_config_from_opt(&opt).await?;
         let mut proxy = Proxy::new(opt.verbose).await;
         let mut signals = Signals::from_kinds(&[SignalKind::interrupt(), SignalKind::terminate()])?;
-        proxy.reload(cfg.proxy_config).await?;
-        signals.wait().await?;
-        proxy.stop().await?;
-        return Ok(());
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let signal_task = tokio::spawn(async move {
+            let result = signals.wait().await;
+            let _ = cancel_tx.send(true);
+            result
+        });
+        match proxy.reload_with_cancel(cfg.proxy_config, cancel_rx).await {
+            Ok(ReloadStatus::Started) => {
+                signal_task.await??;
+                proxy.stop().await?;
+                return Ok(());
+            }
+            Ok(ReloadStatus::Cancelled) => {
+                signal_task.await??;
+                return Ok(());
+            }
+            Err(error) => {
+                signal_task.abort();
+                return Err(error);
+            }
+        }
     }
 
     if opt.interactive {

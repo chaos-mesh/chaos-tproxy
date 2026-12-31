@@ -80,7 +80,7 @@ The controller accepts the following fields.
 
 | Field | Behavior |
 | --- | --- |
-| `proxy_ports` | Destination TCP ports to intercept. An omitted or `null` value stops interception. An empty array attempts network setup and does not stop interception. |
+| `proxy_ports` | Destination TCP ports to intercept. An omitted or `null` value stops interception. An empty array is rejected as invalid configuration without changing active interception. |
 | `rules` | HTTP fault rules. Defaults to an empty list. |
 | `role` | `Client` matches the connection source against the default interface's IPv4 addresses. `Server` matches the destination. An omitted value applies rules in both directions. |
 | `safe_mode` | Defaults to `false`. When enabled, bypasses TCP traffic for the default interface's IPv4 subnet when the source or destination port is between 1 and 1025. Selected `proxy_ports` can be bypassed. |
@@ -105,7 +105,7 @@ The proxy selects all matching rules before applying actions in configuration or
 Actions within a rule execute in the following order.
 
 1. `abort: true` terminates the HTTP exchange without a configured HTTP status.
-2. `delay` waits for a nonnegative duration, such as `500ms`, `1.5s`, or `2m30s`. Use [Jiff's friendly format](https://docs.rs/jiff/1/jiff/fmt/friendly/) with units from hours down to nanoseconds. For a full day, use `24h` instead of `1d`.
+2. `delay` waits for a nonnegative duration, such as `500ms`, `1.5s`, or `2m30s`. Use [Jiff's friendly format](https://docs.rs/jiff/1/jiff/fmt/friendly/) with units from hours down to nanoseconds in descending order without leading whitespace or repeated units. Units larger than hours (`d`, `w`, `M`, `y`) are not supported; for a full day, use `24h` instead of `1d`.
 3. `replace` changes the specified fields.
 4. `patch` appends request query parameters or headers, or merges a JSON body.
 

@@ -1,4 +1,4 @@
-proxy_ports: [80, 8080, 30086] # Omitted or null stops interception; an empty array attempts setup.
+proxy_ports: [80, 8080, 30086] # Omitted or null stops interception; an empty array is rejected.
 rules:
   - target: Request
     selector:

@@ -27,6 +27,9 @@ impl Config {
         raw: RawConfig,
         find_interface: impl FnOnce() -> Result<NetworkInterface, Error>,
     ) -> Result<Self, Error> {
+        if matches!(raw.proxy_ports.as_deref(), Some([])) {
+            return Err(anyhow!("proxy_ports must not be empty"));
+        }
         let role = match raw.role {
             Some(role) if raw.proxy_ports.is_some() => {
                 let ipv4s: Vec<Ipv4Addr> = find_interface()?
@@ -204,5 +207,18 @@ mod tests {
         let raw = serde_json::from_str(r#"{"proxy_ports":[8080],"role":"Client"}"#).unwrap();
         let err = Config::with_interface(raw, || Ok(interface(&["fe80::1/64"]))).unwrap_err();
         assert_eq!(err.to_string(), "no default ipv4");
+    }
+
+    #[test]
+    fn empty_proxy_ports_is_rejected_before_interface_lookup() {
+        for input in [
+            r#"{"proxy_ports":[]}"#,
+            r#"{"proxy_ports":[],"role":"Client"}"#,
+        ] {
+            let raw = serde_json::from_str(input).unwrap();
+            let err = Config::with_interface(raw, || Err(anyhow::anyhow!("should not be called")))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "proxy_ports must not be empty");
+        }
     }
 }

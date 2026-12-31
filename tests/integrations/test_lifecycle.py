@@ -412,6 +412,42 @@ exec /sbin/ip "$@"
         self.assertNotEqual(self.process.wait(timeout=20), 0)
         self.assert_restored()
 
+    def test_file_start_sigterm_cancels_startup_wait(self):
+        started = Path(self.directory.name) / "child-started"
+        self.write_executable("ip", f"""#!/usr/bin/env bash
+if [ "$1" = netns ] && [ "$2" = exec ] && [ "$4" = {shlex.quote(BINARY)} ]; then
+    touch {shlex.quote(str(started))}
+    exec sleep 60
+fi
+exec /sbin/ip "$@"
+""")
+        self.start(file_config={"proxy_ports": [8080]})
+        deadline = time.monotonic() + 5
+        while not started.exists():
+            self.assertIsNone(self.process.poll(), "controller exited before spawning child")
+            self.assertLess(time.monotonic(), deadline, "proxy child did not start")
+            time.sleep(0.05)
+        self.process.send_signal(signal.SIGTERM)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assert_restored()
+
+    def test_empty_proxy_ports_rejected_without_stopping_interception(self):
+        self.start()
+        status, body = self.put({"proxy_ports": []})
+        self.assertEqual(status, 400)
+        self.assertIn("proxy_ports must not be empty", body)
+        self.assert_restored()
+
+        self.assertEqual(self.put(proxy_config("proxy-empty-ports"))[0], 200)
+        self.assert_connectivity("proxy-empty-ports")
+        status, body = self.put({"proxy_ports": []})
+        self.assertEqual(status, 400)
+        self.assertIn("proxy_ports must not be empty", body)
+        self.assert_connectivity("proxy-empty-ports")
+
+        self.assertEqual(self.put({})[0], 200)
+        self.assert_restored()
+
     def test_success_means_listener_bound_and_stop_preserves_nat(self):
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-ready"))[0], 200)
