@@ -28,7 +28,15 @@ cleanup() {
     docker rm -f "$backend" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+coverage_dir=""
+if [[ -n "${TPROXY_COVERAGE_DIR:-}" ]]; then
+    mkdir -p -- "$TPROXY_COVERAGE_DIR"
+    coverage_dir="$(cd -- "$TPROXY_COVERAGE_DIR" && pwd -P)"
+fi
 docker network create "$network" >/dev/null
 docker run -d --rm --network "$network" --name "$backend" "$image" /tests/lifecycle_backend.py >/dev/null
 backend_ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$backend")
@@ -48,10 +56,9 @@ for case in $cases; do
     current="${network}-${case}"
     result=0
     cov_args=()
-    if [[ -n "${TPROXY_COVERAGE_DIR:-}" ]]; then
-        mkdir -p "$TPROXY_COVERAGE_DIR"
+    if [[ -n "$coverage_dir" ]]; then
         cov_args=(
-            -v "$TPROXY_COVERAGE_DIR:/coverage"
+            -v "$coverage_dir:/coverage"
             -e "LLVM_PROFILE_FILE=/coverage/${firewall}-${case}-%p-%m.profraw"
         )
     fi
