@@ -118,7 +118,7 @@ For changes to `podnetmock/`, install libpcap headers and run `go test ./...` fr
 
 - Keep the controller's user-facing `RawConfig` separate from the proxy's internal `RawConfig`. The controller converts the port array to a comma-separated string for the subprocess.
 - Preserve `.json` and `.yaml` file input and JSON configuration through HTTP `PUT` requests over standard input. Write interactive responses to standard output and logs to standard error.
-- Preserve stop semantics. An omitted or `null` `proxy_ports` value stops interception. An empty array attempts network setup and does not stop interception.
+- Preserve stop semantics. An omitted or `null` `proxy_ports` value stops interception. Reject an empty array during configuration validation (`400 Bad Request` in interactive mode) without modifying active interception or networking.
 - Treat `interface`, `listen_port`, `proxy_mark`, `ignore_mark`, and `route_table` as ignored compatibility fields. Do not describe them as effective settings.
 - Keep selector behavior, rule order, HTTP framing, raw TCP fallback, and TLS behavior consistent between configuration conversion and runtime handling. Update examples and tests when changing these contracts.
 - Preserve removal of `Content-Length` after body replacement or JSON merge. The `update_content_length` option is not supported. TLS key parsing accepts PEM RSA PKCS#1 keys.

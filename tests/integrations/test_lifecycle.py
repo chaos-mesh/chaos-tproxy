@@ -412,6 +412,159 @@ exec /sbin/ip "$@"
         self.assertNotEqual(self.process.wait(timeout=20), 0)
         self.assert_restored()
 
+    def test_file_start_sigterm_cancels_startup_wait(self):
+        started = Path(self.directory.name) / "child-started"
+        self.write_executable("ip", f"""#!/usr/bin/env bash
+if [ "$1" = netns ] && [ "$2" = exec ] && [ "$4" = {shlex.quote(BINARY)} ]; then
+    touch {shlex.quote(str(started))}
+    exec sleep 60
+fi
+exec /sbin/ip "$@"
+""")
+        self.start(file_config={"proxy_ports": [8080]})
+        deadline = time.monotonic() + 5
+        while not started.exists():
+            self.assertIsNone(self.process.poll(), "controller exited before spawning child")
+            self.assertLess(time.monotonic(), deadline, "proxy child did not start")
+            time.sleep(0.05)
+        self.process.send_signal(signal.SIGTERM)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assert_restored()
+
+    def test_empty_proxy_ports_rejected_without_stopping_interception(self):
+        self.start()
+        status, body = self.put({"proxy_ports": []})
+        self.assertEqual(status, 400)
+        self.assertIn("proxy_ports must not be empty", body)
+        self.assert_restored()
+
+        self.assertEqual(self.put(proxy_config("proxy-empty-ports"))[0], 200)
+        self.assert_connectivity("proxy-empty-ports")
+        status, body = self.put({"proxy_ports": []})
+        self.assertEqual(status, 400)
+        self.assertIn("proxy_ports must not be empty", body)
+        self.assert_connectivity("proxy-empty-ports")
+
+        self.assertEqual(self.put({})[0], 200)
+        self.assert_restored()
+
+    def h2_frame(self, frame_type, flags, stream_id, payload=b""):
+        return struct.pack("!IBBI", len(payload), frame_type, flags, stream_id)[1:] + payload
+
+    def read_h2_frame(self, deadline):
+        while len(self.response_buffer) < 9:
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0, "HTTP/2 frame header timed out")
+            ready, _, _ = select.select([self.process.stdout], [], [], remaining)
+            if ready:
+                chunk = os.read(self.process.stdout.fileno(), 65536)
+                self.assertTrue(chunk, "controller closed stdout during HTTP/2 exchange")
+                self.response_buffer += chunk
+        length = int.from_bytes(self.response_buffer[:3], "big")
+        frame_type, flags, stream_id = struct.unpack("!BBI", self.response_buffer[3:9])
+        stream_id &= 0x7FFFFFFF
+        while len(self.response_buffer) < 9 + length:
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0, "HTTP/2 frame payload timed out")
+            ready, _, _ = select.select([self.process.stdout], [], [], remaining)
+            if ready:
+                chunk = os.read(self.process.stdout.fileno(), 65536)
+                self.assertTrue(chunk, "HTTP/2 frame payload was truncated")
+                self.response_buffer += chunk
+        payload = self.response_buffer[9:9 + length]
+        self.response_buffer = self.response_buffer[9 + length:]
+        return frame_type, flags, stream_id, payload
+
+    def h2_send_put(self, stream_id, config):
+        # HPACK: :method=PUT, :path=/, :scheme=http, :authority=localhost
+        headers = b"\x02\x03PUT\x84\x86\x01\x09localhost"
+        body = json.dumps(config, separators=(",", ":")).encode()
+        self.process.stdin.write(
+            self.h2_frame(1, 0x04, stream_id, headers)
+            + self.h2_frame(0, 0x01, stream_id, body)
+        )
+        self.process.stdin.flush()
+
+    def h2_wait_ok(self, stream_id, timeout=20):
+        deadline = time.monotonic() + timeout
+        got_ok = False
+        while True:
+            frame_type, flags, sid, payload = self.read_h2_frame(deadline)
+            if frame_type == 4 and flags == 0:
+                self.process.stdin.write(self.h2_frame(4, 1, 0))
+                self.process.stdin.flush()
+            elif frame_type == 1 and sid == stream_id:
+                self.assertTrue(payload and payload[0] == 0x88, f"expected HTTP/2 200, got {payload!r}")
+                got_ok = True
+                if flags & 0x01:
+                    return
+            elif frame_type == 0 and sid == stream_id and (flags & 0x01):
+                self.assertTrue(got_ok)
+                return
+
+    def test_http2_rst_stream_during_startup_rolls_back(self):
+        started = Path(self.directory.name) / "child-started"
+        release = Path(self.directory.name) / "child-release"
+        once = Path(self.directory.name) / "child-once"
+        self.write_executable("ip", f"""#!/usr/bin/env bash
+if [ "$1" = netns ] && [ "$2" = exec ] && [ "$4" = {shlex.quote(BINARY)} ] && [ ! -f {shlex.quote(str(once))} ]; then
+    touch {shlex.quote(str(once))} {shlex.quote(str(started))}
+    while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.05; done
+    exit 17
+fi
+exec /sbin/ip "$@"
+""")
+        self.start()
+        self.process.stdin.write(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + self.h2_frame(4, 0, 0))
+        self.process.stdin.flush()
+        deadline = time.monotonic() + 5
+        while True:
+            frame_type, flags, _, _ = self.read_h2_frame(deadline)
+            if frame_type == 4 and flags == 0:
+                self.process.stdin.write(self.h2_frame(4, 1, 0))
+                self.process.stdin.flush()
+                break
+
+        self.h2_send_put(1, proxy_config("proxy-rst"))
+        deadline = time.monotonic() + 5
+        while not started.exists():
+            self.assertIsNone(self.process.poll(), "controller exited before spawning child")
+            self.assertLess(time.monotonic(), deadline, "proxy child did not start")
+            time.sleep(0.05)
+
+        # Reset stream 1 and synchronize with PING ACK so Hyper processes RST_STREAM
+        # before the child exits and triggers readiness failure rollback.
+        self.process.stdin.write(
+            self.h2_frame(3, 0, 1, struct.pack("!I", 8))
+            + self.h2_frame(6, 0, 0, b"rst-sync")
+        )
+        self.process.stdin.flush()
+        deadline = time.monotonic() + 5
+        while True:
+            frame_type, flags, _, payload = self.read_h2_frame(deadline)
+            if frame_type == 6 and flags == 1 and payload == b"rst-sync":
+                break
+
+        release.touch()
+        deadline = time.monotonic() + 5
+        while (
+            run("ip", "netns", "list")
+            or self.links() != self.baseline_links
+            or self.addresses() != self.baseline_addresses
+            or run("ip", "-4", "route", "show", "default") != self.baseline_default
+        ):
+            self.assertIsNone(self.process.poll(), "controller exited during rollback")
+            self.assertLess(time.monotonic(), deadline, "dropped HTTP/2 reload did not roll back")
+            time.sleep(0.05)
+        self.assert_restored()
+
+        self.h2_send_put(3, proxy_config("proxy-after-rst"))
+        self.h2_wait_ok(3)
+        self.assert_connectivity("proxy-after-rst")
+        self.h2_send_put(5, {})
+        self.h2_wait_ok(5)
+        self.assert_restored()
+
     def test_success_means_listener_bound_and_stop_preserves_nat(self):
         self.start()
         self.assertEqual(self.put(proxy_config("proxy-ready"))[0], 200)

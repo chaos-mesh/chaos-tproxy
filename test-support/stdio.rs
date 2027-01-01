@@ -136,10 +136,19 @@ async fn http2_configuration_errors_preserve_connection_and_stdin_eof_exits() {
                 .context("HTTP/2 handshake timed out")??;
         let driver = tokio::spawn(connection);
         let result = async {
-            for (json, expected_status) in [
-                ("{}", StatusCode::OK),
-                (r#""notconfig""#, StatusCode::BAD_REQUEST),
-                ("{}", StatusCode::OK),
+            for (json, expected_status, expected_error) in [
+                ("{}", StatusCode::OK, None),
+                (
+                    r#""notconfig""#,
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid type"),
+                ),
+                (
+                    r#"{"proxy_ports":[]}"#,
+                    StatusCode::BAD_REQUEST,
+                    Some("proxy_ports must not be empty"),
+                ),
+                ("{}", StatusCode::OK, None),
             ] {
                 timeout(TIMEOUT, async {
                     let request = Request::put("http://localhost/")
@@ -153,10 +162,10 @@ async fn http2_configuration_errors_preserve_connection_and_stdin_eof_exits() {
                         response.status()
                     );
                     let body = hyper::body::to_bytes(response.into_body()).await?;
-                    if expected_status == StatusCode::BAD_REQUEST {
+                    if let Some(expected_error) = expected_error {
                         ensure!(
-                            String::from_utf8_lossy(&body).contains("invalid type"),
-                            "missing configuration error in {body:?}"
+                            String::from_utf8_lossy(&body).contains(expected_error),
+                            "missing configuration error {expected_error:?} in {body:?}"
                         );
                     } else {
                         ensure!(
